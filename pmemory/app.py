@@ -1,0 +1,554 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import time
+from collections import defaultdict, deque
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any, Callable
+
+from fastapi import Depends, FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+
+from pmemory import __version__, MEMORY_PROTOCOL_VERSION, SYSTEM_NAME
+from pmemory.config import Settings
+from pmemory.errors import AppError, ForbiddenError, RateLimitError, UnauthorizedError, ValidationError
+from pmemory.security import Principal, VALID_SCOPES
+from pmemory.service import MemoryService
+from pmemory.timeutil import now_iso
+
+
+LOGGER = logging.getLogger("pmemory")
+
+
+def configure_logging(settings: Settings) -> None:
+    settings.ensure_dirs()
+    handler = logging.FileHandler(settings.logs_dir / "pmemory.log", encoding="utf-8")
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s"))
+    root = logging.getLogger()
+    root.setLevel(logging.INFO)
+    root.handlers = [handler]
+
+
+class RateLimiter:
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+        self._buckets: dict[tuple[str, str], deque[float]] = defaultdict(deque)
+
+    def check(self, bucket: str, identity: str, limit: int) -> None:
+        now = time.monotonic()
+        key = (bucket, identity)
+        queue = self._buckets[key]
+        while queue and queue[0] <= now - self.settings.rate_window_seconds:
+            queue.popleft()
+        if len(queue) >= limit:
+            raise RateLimitError(self.settings.rate_window_seconds)
+        queue.append(now)
+
+
+def create_app(settings: Settings | None = None) -> FastAPI:
+    settings = settings or Settings.from_env()
+    configure_logging(settings)
+    service = MemoryService(settings)
+    limiter = RateLimiter(settings)
+    limits = {
+        "read": settings.rate_read,
+        "write_candidate": settings.rate_write,
+        "admin": settings.rate_admin,
+    }
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        LOGGER.info("P-Memory starting: version=%s db=%s", __version__, settings.db_path)
+        yield
+        LOGGER.info("P-Memory stopping")
+
+    app = FastAPI(
+        title="P-Memory API",
+        description="Auditable, cross-AI personal long-term memory service.",
+        version=__version__,
+        lifespan=lifespan,
+    )
+
+    def error_response(exc: AppError, request: Request) -> JSONResponse:
+        try:
+            service.store.audit(
+                actor_id=getattr(request.state, "actor_id", "anonymous"),
+                client_id=getattr(request.state, "client_id", request.headers.get("x-client-id", "unknown")),
+                action=f"{request.method.lower()}:{request.url.path}",
+                resource_type="http",
+                resource_id=request.url.path,
+                result="error",
+                status_code=exc.status_code,
+                detail={"code": exc.code, "message": exc.message},
+            )
+        except Exception:
+            LOGGER.exception("Failed to record error audit entry")
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={"error": {"code": exc.code, "message": exc.message, "details": exc.details}},
+            headers=exc.headers,
+        )
+
+    @app.exception_handler(AppError)
+    async def app_error_handler(request: Request, exc: AppError) -> JSONResponse:
+        return error_response(exc, request)
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_handler(_request: Request, exc: RequestValidationError) -> JSONResponse:
+        return JSONResponse(
+            status_code=422,
+            content={"error": {"code": "VALIDATION_ERROR", "message": "Invalid request.", "details": exc.errors()}},
+        )
+
+    @app.middleware("http")
+    async def request_context(request: Request, call_next: Callable):
+        started = time.monotonic()
+        request.state.actor_id = "anonymous"
+        identity = request.headers.get("x-forwarded-for", request.client.host if request.client else "unknown")
+        request.state.rate_identity = identity.split(",")[0].strip()
+        try:
+            if request.method in {"POST", "PUT", "PATCH", "DELETE"} and request.url.path.startswith("/api/"):
+                await parse_body(request)
+            if len(await request.body()) > settings.max_body_bytes:
+                raise ValidationError("Request body is too large.")
+            response = await call_next(request)
+        except AppError as exc:
+            response = error_response(exc, request)
+        except Exception as exc:
+            LOGGER.exception("Unhandled request error")
+            response = JSONResponse(
+                status_code=500,
+                content={"error": {"code": "INTERNAL_ERROR", "message": "Internal server error.", "details": None}},
+            )
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        response.headers["X-PMemory-Version"] = __version__
+        elapsed = round((time.monotonic() - started) * 1000, 2)
+        response.headers["X-Response-Time-Ms"] = str(elapsed)
+        return response
+
+    def principal(request: Request, scope: str = "read") -> Principal:
+        raw_key = (
+            request.headers.get("authorization", "").removeprefix("Bearer ").strip()
+            or request.headers.get("x-api-key", "").strip()
+        )
+        try:
+            found = service.keys.authenticate(raw_key)
+        except AppError:
+            limiter.check("auth_fail", getattr(request.state, "rate_identity", "unknown"), settings.rate_auth_fail)
+            raise
+        if not found.has(scope):
+            raise ForbiddenError(f"Scope '{scope}' is required for this operation.")
+        limiter.check(scope, found.key_id, limits[scope])
+        request.state.actor_id = found.key_id
+        request.state.client_id = request.headers.get("x-client-id", found.client_id)
+        return found
+
+
+    def require_read(request: Request) -> Principal:
+        return cached_principal(request, "read")
+
+    def require_write_candidate(request: Request) -> Principal:
+        return cached_principal(request, "write_candidate")
+
+    def require_admin(request: Request) -> Principal:
+        return cached_principal(request, "admin")
+
+    def cached_principal(request: Request, scope: str) -> Principal:
+        existing = getattr(request.state, "principal", None)
+        if existing is not None:
+            if not existing.has(scope):
+                raise ForbiddenError(f"Scope '{scope}' is required for this operation.")
+            return existing
+        found = principal(request, scope)
+        request.state.principal = found
+        return found
+
+    def body(request: Request) -> dict:
+        return request.state.json_body
+
+    async def parse_body(request: Request) -> None:
+        raw = await request.body()
+        if not raw:
+            request.state.json_body = {}
+            return
+        if len(raw) > settings.max_body_bytes:
+            raise ValidationError("Request body too large.")
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise ValidationError("Request body must be valid JSON.") from exc
+        if not isinstance(parsed, dict):
+            raise ValidationError("Request body must be a JSON object.")
+        request.state.json_body = parsed
+
+    def client(request: Request, actor: Principal) -> str:
+        explicit = str(request.headers.get("x-client-id", "")).strip()
+        return explicit or actor.client_id
+
+    def _noop(_request: Request) -> None:
+        return None
+
+    app.state.service = service
+    app.state.settings = settings
+
+    @app.get("/healthz")
+    def healthz():
+        return {"status": "ok", "service": SYSTEM_NAME, "version": __version__}
+
+    @app.get("/api/health")
+    def health(_actor: Principal = Depends(require_read)):
+        return service.store.health()
+
+    @app.get("/api/bootstrap")
+    def bootstrap(request: Request, actor: Principal = Depends(require_read)):
+        return service.bootstrap(client(request, actor))
+
+    @app.get("/api/first-read")
+    def first_read(
+        request: Request,
+        limit: int = 100,
+        actor: Principal = Depends(require_read),
+    ):
+        return service.first_read(client(request, actor), limit)
+
+    @app.post("/api/clients/register")
+    def register_client(request: Request, actor: Principal = Depends(require_read)):
+        payload = body(request)
+        result = service.store.register_client(
+            client_id=str(payload.get("client_id") or client(request, actor)),
+            client_version=str(payload.get("client_version") or ""),
+            capabilities=list(payload.get("capabilities") or []),
+        )
+        service.store.audit(
+            actor_id=actor.key_id, client_id=result["client_id"], action="client.register",
+            resource_type="client", resource_id=result["client_id"], result="success", status_code=200,
+        )
+        return result
+
+    @app.post("/api/memories/candidates")
+    def add_candidate(request: Request, actor: Principal = Depends(require_write_candidate)):
+        payload = body(request)
+        required = ["entity", "category", "key", "value"]
+        missing = [item for item in required if not payload.get(item)]
+        if missing:
+            raise ValidationError(f"Missing required fields: {', '.join(missing)}")
+        result = service.store.add_candidate(
+            entity=str(payload["entity"]), category=str(payload["category"]), key=str(payload["key"]),
+            value=str(payload["value"]), memory_type=str(payload.get("type") or "INFERENCE"),
+            detail=dict(payload.get("detail") or {}), source_ids=list(payload.get("source_ids") or []),
+            tags=list(payload.get("tags") or []), confidence=float(payload.get("confidence", 0.7)),
+            reason=str(payload.get("reason") or "Candidate submitted by AI client"),
+            actor_id=actor.key_id, client_id=client(request, actor),
+        )
+        return result
+
+    @app.post("/api/search")
+    def search(request: Request, actor: Principal = Depends(require_read)):
+        payload = body(request)
+        return service.store.search_memories(
+            str(payload.get("query") or ""),
+            category=payload.get("category"),
+            memory_type=payload.get("type"),
+            status=payload.get("status", "ACTIVE"),
+            entity=payload.get("entity"),
+            tag=payload.get("tag"),
+            valid_from=payload.get("valid_from"),
+            valid_until=payload.get("valid_until"),
+            limit=min(int(payload.get("limit", 20)), 100),
+            detail=bool(payload.get("detail", False)),
+        )
+
+    @app.get("/api/memories")
+    def list_memories(
+        category: str | None = None,
+        type: str | None = None,
+        status: str | None = None,
+        entity: str | None = None,
+        tag: str | None = None,
+        limit: int = 100,
+        detail: bool = False,
+        _actor: Principal = Depends(require_read),
+    ):
+        return service.store.list_memories(
+            category=category, memory_type=type, status=status, entity=entity, tag=tag,
+            limit=min(limit, 500), detail=detail,
+        )
+
+    @app.get("/api/memories/{memory_id}")
+    def get_memory(
+        memory_id: str,
+        detail: bool = False,
+        _actor: Principal = Depends(require_read),
+    ):
+        return service.store.get_memory(memory_id, detail=detail)
+
+    @app.get("/api/memories/{memory_id}/detail")
+    def get_memory_detail(
+        memory_id: str,
+        _actor: Principal = Depends(require_read),
+    ):
+        return service.store.get_memory(memory_id, detail=True)
+
+    @app.get("/api/memories/{memory_id}/history")
+    def memory_history(
+        memory_id: str,
+        _actor: Principal = Depends(require_read),
+    ):
+        return service.store.history(memory_id)
+
+    @app.get("/api/sources/{source_id}")
+    def get_source(
+        source_id: str,
+        _actor: Principal = Depends(require_read),
+    ):
+        return service.store.get_source(source_id)
+
+    @app.post("/api/sources")
+    def create_source(request: Request, actor: Principal = Depends(require_write_candidate)):
+        payload = body(request)
+        return service.store.create_source(
+            kind=str(payload.get("kind") or "message"), title=str(payload.get("title") or ""),
+            content=str(payload.get("content") or ""), client_id=client(request, actor),
+            actor_id=actor.key_id, metadata=dict(payload.get("metadata") or {}),
+            captured_at=payload.get("captured_at"), redacted=bool(payload.get("redacted", True)),
+        )
+
+    @app.get("/api/sources")
+    def list_sources(
+        limit: int = 100,
+        _actor: Principal = Depends(require_read),
+    ):
+        return service.store.list_sources(limit=min(max(limit, 1), 500))
+
+    @app.put("/api/memories/{memory_id}")
+    def update_memory(
+        memory_id: str,
+        request: Request,
+        actor: Principal = Depends(require_admin),
+    ):
+        payload = body(request)
+        return service.store.update_memory(
+            memory_id,
+            value=payload.get("value"),
+            detail=payload.get("detail"),
+            reason=str(payload.get("reason") or "Administrative update"),
+            actor_id=actor.key_id, client_id=client(request, actor),
+            status=payload.get("status"), confidence=payload.get("confidence"), tags=payload.get("tags"),
+        )
+
+    @app.post("/api/memories/{memory_id}/restore")
+    def restore_memory(
+        memory_id: str,
+        request: Request,
+        actor: Principal = Depends(require_admin),
+    ):
+        payload = body(request)
+        version = int(payload.get("version", 0))
+        return service.store.restore_version(memory_id, version, actor.key_id, client(request, actor))
+
+    @app.post("/api/memories/merge")
+    def merge_memory(request: Request, actor: Principal = Depends(require_admin)):
+        payload = body(request)
+        return service.merge(
+            str(payload.get("primary_id") or ""), str(payload.get("duplicate_id") or ""),
+            reason=str(payload.get("reason") or "Administrative merge"),
+            actor_id=actor.key_id, client_id=client(request, actor),
+        )
+
+    @app.post("/api/memories/{memory_id}/archive")
+    def archive_memory(
+        memory_id: str,
+        request: Request,
+        actor: Principal = Depends(require_admin),
+    ):
+        payload = body(request)
+        return service.archive(
+            memory_id, status=str(payload.get("status") or "ARCHIVED"),
+            reason=str(payload.get("reason") or "Administrative archive"),
+            actor_id=actor.key_id, client_id=client(request, actor),
+        )
+
+    @app.post("/api/conflicts")
+    def create_conflict(request: Request, actor: Principal = Depends(require_write_candidate)):
+        payload = body(request)
+        return service.store.create_conflict(
+            str(payload.get("memory_id") or ""), str(payload.get("proposed_value") or ""),
+            str(payload.get("reason") or ""), dict(payload.get("proposed_detail") or {}),
+            list(payload.get("proposed_sources") or []),
+            actor_id=actor.key_id, client_id=client(request, actor),
+        )
+
+    @app.get("/api/conflicts")
+    def list_conflicts(
+        status: str = "OPEN",
+        _actor: Principal = Depends(require_read),
+    ):
+        return service.store.list_conflicts(status=status)
+
+    @app.post("/api/conflicts/{conflict_id}/resolve")
+    def resolve_conflict(
+        conflict_id: str,
+        request: Request,
+        actor: Principal = Depends(require_admin),
+    ):
+        payload = body(request)
+        return service.store.resolve_conflict(
+            conflict_id, resolution=str(payload.get("resolution") or ""), actor_id=actor.key_id,
+            client_id=client(request, actor),
+        )
+
+    @app.delete("/api/memories/{memory_id}")
+    def delete_memory(
+        memory_id: str,
+        request: Request,
+        hard: bool = False,
+        purge_sources: bool = False,
+        reason: str = "",
+        actor: Principal = Depends(require_admin),
+    ):
+        return service.store.delete_memory(
+            memory_id, hard=hard, purge_sources=purge_sources, reason=reason,
+            actor_id=actor.key_id, client_id=client(request, actor),
+        )
+
+    @app.post("/api/memories/batch")
+    def batch_update_memories(request: Request, actor: Principal = Depends(require_admin)):
+        payload = body(request)
+        ids = payload.get("memory_ids") or payload.get("ids") or []
+        if not isinstance(ids, list):
+            raise ValidationError("memory_ids must be an array.")
+        patch = payload.get("patch") or {}
+        if not isinstance(patch, dict):
+            raise ValidationError("patch must be an object.")
+        return service.store.batch_update(
+            [str(item) for item in ids], patch=patch,
+            reason=str(payload.get("reason") or "Administrative batch update"),
+            actor_id=actor.key_id, client_id=client(request, actor),
+        )
+
+    @app.post("/api/admin/reindex")
+    def reindex(request: Request, actor: Principal = Depends(require_admin)):
+        return service.store.rebuild_index(actor_id=actor.key_id, client_id=client(request, actor))
+
+    @app.get("/api/clients")
+    def list_clients(_actor: Principal = Depends(require_admin)):
+        return service.store.list_clients()
+
+    @app.get("/api/audit")
+    def list_audit(
+        limit: int = 200,
+        _actor: Principal = Depends(require_admin),
+    ):
+        return service.store.list_audit(limit=min(limit, 1000))
+
+    @app.get("/api/keys")
+    def list_keys(_actor: Principal = Depends(require_admin)):
+        return service.keys.list_keys()
+
+    @app.post("/api/keys")
+    def issue_key(request: Request, actor: Principal = Depends(require_admin)):
+        payload = body(request)
+        raw_key, record = service.keys.issue(
+            label=str(payload.get("label") or "Unlabeled key"),
+            scopes=list(payload.get("scopes") or ["read"]),
+            client_id=str(payload.get("client_id") or client(request, actor)),
+        )
+        service.store.audit(
+            actor_id=actor.key_id, client_id=record["client_id"], action="key.issue", resource_type="key",
+            resource_id=record["key_id"], result="success", status_code=201,
+        )
+        return {"key": raw_key, "record": record}
+
+    @app.delete("/api/keys/{key_id}")
+    def revoke_key(
+        key_id: str,
+        actor: Principal = Depends(require_admin),
+    ):
+        record = service.keys.revoke(key_id)
+        service.store.audit(
+            actor_id=actor.key_id, client_id=actor.client_id, action="key.revoke", resource_type="key",
+            resource_id=key_id, result="success", status_code=200,
+        )
+        return record
+
+    @app.post("/api/backup")
+    def backup(_actor: Principal = Depends(require_admin)):
+        return service.export_backup()
+
+    @app.get("/api/backups")
+    def list_backups(_actor: Principal = Depends(require_admin)):
+        files = sorted(settings.backup_dir.glob("pmemory-*.sqlite3.enc"), key=lambda path: path.stat().st_mtime, reverse=True)
+        return [
+            {"file": str(path), "size": path.stat().st_size, "created_at": path.stat().st_mtime}
+            for path in files
+        ]
+
+    @app.post("/api/backup/verify")
+    def verify_backup(request: Request, actor: Principal = Depends(require_admin)):
+        return service.verify_backup(str(body(request).get("file") or ""))
+
+    @app.post("/api/backup/restore")
+    def restore_backup(request: Request, actor: Principal = Depends(require_admin)):
+        payload = body(request)
+        result = service.restore_backup(
+            str(payload.get("file") or ""), confirm_phrase=str(payload.get("confirm_phrase") or "")
+        )
+        service.store.audit(
+            actor_id=actor.key_id, client_id=actor.client_id, action="backup.restore", resource_type="database",
+            resource_id=settings.db_path.name, result="success", status_code=200, detail=result,
+        )
+        return result
+
+    @app.get("/api/protocol")
+    def protocol(_actor: Principal = Depends(require_read)):
+        return {
+            "system": SYSTEM_NAME, "version": __version__, "protocol_version": MEMORY_PROTOCOL_VERSION,
+            "tools": service.bootstrap("protocol-inspection")["tools"],
+        }
+
+    @app.get("/mcp")
+    def mcp_info():
+        return {
+            "name": "pmemory", "version": __version__, "protocol_version": MEMORY_PROTOCOL_VERSION,
+            "transports": ["streamable-http"], "endpoints": ["/mcp", "/mcp/messages"],
+            "stdio": "python -m pmemory.mcp_stdio",
+        }
+
+    @app.post("/mcp")
+    @app.post("/mcp/messages")
+    async def mcp_messages(request: Request):
+        try:
+            message = json.loads((await request.body()).decode("utf-8"))
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return JSONResponse(status_code=400, content={"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}})
+        from pmemory.mcp import handle_message
+
+        response = handle_message(
+            service, message, request.headers,
+            rate_limit=lambda scope, key_id: limiter.check(scope, key_id, limits[scope]),
+        )
+        if response is None:
+            return JSONResponse(status_code=202, content={})
+        return JSONResponse(content=response)
+
+    static_dir = settings.static_dir
+    if static_dir.is_dir():
+        app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
+
+    @app.get("/")
+    def dashboard():
+        target = static_dir / "admin.html"
+        if not target.is_file():
+            target = static_dir / "index.html"
+        return FileResponse(target)
+
+    return app
+

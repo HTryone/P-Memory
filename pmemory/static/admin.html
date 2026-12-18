@@ -1,0 +1,472 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>P-Memory 管理台</title>
+  <style>
+    :root { color-scheme: dark; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    body { margin: 0; background: #0b0f14; color: #d7e0ea; }
+    header { padding: 14px 20px; border-bottom: 1px solid #26313d; display: flex; gap: 12px; align-items: center; flex-wrap: wrap; position: sticky; top: 0; background: #0b0f14; z-index: 2; }
+    h1 { font-size: 18px; margin: 0; color: #7dd3fc; }
+    h2 { font-size: 13px; margin: 18px 0 8px; color: #93c5fd; border-bottom: 1px solid #1f2937; padding-bottom: 6px; }
+    h2:first-child { margin-top: 0; }
+    input, select, textarea, button { font: inherit; font-size: 12px; background: #111820; color: #d7e0ea; border: 1px solid #334155; padding: 6px 8px; border-radius: 6px; }
+    button { cursor: pointer; border-color: #0ea5e9; color: #bae6fd; }
+    button:hover { background: #0c4a6e; }
+    button.warn { border-color: #f59e0b; color: #fcd34d; }
+    button.danger { border-color: #ef4444; color: #fca5a5; }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    main { display: grid; grid-template-columns: 420px 1fr; gap: 16px; padding: 16px 20px; align-items: start; }
+    .panel { border: 1px solid #26313d; border-radius: 8px; padding: 14px; background: #0f151c; }
+    label { display: block; font-size: 11px; margin: 6px 0 3px; color: #94a3b8; }
+    input, select, textarea { width: 100%; box-sizing: border-box; }
+    textarea { min-height: 54px; resize: vertical; }
+    .row { display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap; align-items: center; }
+    .row > * { flex: 0 0 auto; }
+    .row input, .row select { flex: 1 1 120px; width: auto; }
+    .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+    pre { white-space: pre-wrap; word-break: break-word; background: #080b10; padding: 12px; border-radius: 6px; min-height: 420px; max-height: calc(100vh - 120px); overflow: auto; border: 1px solid #1f2937; margin: 0; }
+    .muted { color: #64748b; font-size: 11px; }
+    .error { color: #fca5a5; }
+    @media (max-width: 1000px) { main { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>P-Memory</h1>
+    <input id="apiKey" type="password" placeholder="管理员 API Key（仅保存在当前页面内存）" style="width:360px" autocomplete="off">
+    <button id="loadBtn">加载</button>
+    <span id="status" class="muted">未连接</span>
+  </header>
+  <main>
+    <section class="panel">
+      <h2>检索与浏览</h2>
+      <label>关键词 / 问题</label>
+      <input id="query" placeholder="例如：我的常驻城市是哪里？">
+      <div class="grid2">
+        <div><label>分类</label><select id="searchCategory"><option value="">全部</option></select></div>
+        <div><label>类型</label><select id="searchType"><option value="">全部</option><option>FACT</option><option>PREFERENCE</option><option>GOAL</option><option>INFERENCE</option><option>UNKNOWN</option></select></div>
+      </div>
+      <div class="grid2">
+        <div><label>状态</label><select id="searchStatus"><option>ACTIVE</option><option>SUPERSEDED</option><option>EXPIRED</option><option>ARCHIVED</option><option>DELETED</option></select></div>
+        <div><label>数量</label><input id="limit" type="number" value="50" min="1" max="200"></div>
+      </div>
+      <div class="row">
+        <button id="searchBtn">搜索</button>
+        <button id="recentBtn">最近记忆</button>
+        <button id="refreshBtn">刷新选中</button>
+        <button id="healthBtn">健康检查</button>
+      </div>
+      <label>当前记忆</label>
+      <select id="memorySelect"></select>
+
+      <h2>记忆详情、来源与版本</h2>
+      <div class="row">
+        <button id="detailBtn">查看精简+详情</button>
+        <button id="sourceBtn">查看来源</button>
+        <button id="historyBtn">历史版本</button>
+      </div>
+      <div class="row">
+        <input id="restoreVersion" type="number" min="1" placeholder="版本号">
+        <button id="restoreBtn">恢复该版本</button>
+      </div>
+
+      <h2>编辑、归档与删除</h2>
+      <label>新 Value</label>
+      <textarea id="editValue" placeholder="留空表示保持当前 value"></textarea>
+      <div class="grid2">
+        <div><label>状态</label><select id="editStatus"><option>ACTIVE</option><option>SUPERSEDED</option><option>EXPIRED</option><option>ARCHIVED</option><option>DELETED</option></select></div>
+        <div><label>置信度</label><input id="editConfidence" type="number" min="0" max="1" step="0.05" placeholder="0-1"></div>
+      </div>
+      <label>标签（逗号分隔）</label>
+      <input id="editTags">
+      <label>修改原因</label>
+      <input id="editReason" placeholder="例如：用户明确纠正">
+      <div class="row">
+        <button id="updateBtn">保存修改</button>
+        <button id="archiveBtn" class="warn">归档</button>
+        <button id="expireBtn" class="warn">标记过期</button>
+      </div>
+      <div class="row">
+        <button id="softDeleteBtn" class="danger">逻辑删除（保留历史）</button>
+        <button id="hardDeleteBtn" class="danger">彻底删除</button>
+        <label style="display:flex;gap:4px;align-items:center;margin:0"><input id="purgeSources" type="checkbox" style="width:auto"> 同时清理未引用来源</label>
+      </div>
+
+      <h2>合并与冲突</h2>
+      <div class="row">
+        <input id="duplicateId" placeholder="重复记忆 ID">
+        <button id="mergeBtn">合并到当前记忆</button>
+      </div>
+      <label>冲突提议值</label>
+      <input id="conflictValue" placeholder="提议的新 value">
+      <label>冲突原因</label>
+      <input id="conflictReason" placeholder="例如：用户纠正 / 新证据冲突">
+      <div class="row">
+        <button id="createConflictBtn">创建待确认冲突</button>
+        <button id="loadConflictsBtn">刷新待确认</button>
+      </div>
+      <select id="conflictSelect"></select>
+      <div class="row">
+        <button id="acceptConflictBtn" class="warn">接受并更新记忆</button>
+        <button id="rejectConflictBtn">拒绝冲突</button>
+      </div>
+
+      <h2>批量修改</h2>
+      <label>记忆 ID（每行一个或逗号分隔，最多 200 个）</label>
+      <textarea id="batchIds"></textarea>
+      <div class="grid2">
+        <div><label>批量状态（留空不变）</label><select id="batchStatus"><option value="">不变</option><option>ACTIVE</option><option>SUPERSEDED</option><option>EXPIRED</option><option>ARCHIVED</option><option>DELETED</option></select></div>
+        <div><label>批量置信度</label><input id="batchConfidence" type="number" min="0" max="1" step="0.05" placeholder="留空不变"></div>
+      </div>
+      <label>批量标签（逗号分隔，留空不变）</label>
+      <input id="batchTags">
+      <div class="row"><button id="batchBtn">执行批量修改</button></div>
+
+      <h2>新增候选记忆</h2>
+      <div class="grid2">
+        <div><label>实体</label><input id="addEntity" value="user"></div>
+        <div><label>分类</label><select id="addCategory"></select></div>
+      </div>
+      <label>Key</label><input id="addKey" placeholder="例如：device_rom">
+      <label>Value</label><textarea id="addValue"></textarea>
+      <div class="grid2">
+        <div><label>类型</label><select id="addType"><option>INFERENCE</option><option>FACT</option><option>PREFERENCE</option><option>GOAL</option><option>UNKNOWN</option></select></div>
+        <div><label>置信度</label><input id="addConfidence" type="number" min="0" max="1" step="0.05" value="0.7"></div>
+      </div>
+      <label>详情 JSON</label><textarea id="addDetail">{}</textarea>
+      <label>标签（逗号分隔）</label><input id="addTags">
+      <label>原始来源内容（可选，将先归档为 source）</label><textarea id="addSource"></textarea>
+      <label>提交原因</label><input id="addReason" placeholder="例如：用户明确要求记住">
+      <div class="row"><button id="addBtn">提交候选</button></div>
+
+      <h2>客户端、密钥、审计、备份与索引</h2>
+      <div class="row">
+        <button id="clientsBtn">客户端</button>
+        <button id="keysBtn">API Keys</button>
+        <button id="auditBtn">审计日志</button>
+        <button id="backupsBtn">备份列表</button>
+        <button id="backupBtn">创建加密备份</button>
+        <button id="reindexBtn" class="warn">重建全文索引</button>
+      </div>
+      <div class="grid2" style="margin-top:8px">
+        <div><label>新 Key 标签</label><input id="keyLabel" placeholder="例如：claude-desktop"></div>
+        <div><label>所属 client_id</label><input id="keyClientId" placeholder="例如：claude-desktop"></div>
+      </div>
+      <label>Scopes（空格或逗号分隔）</label>
+      <input id="keyScopes" value="read write_candidate">
+      <div class="row"><button id="issueKeyBtn">签发新 Key</button></div>
+      <label>选择 Key 以撤销</label>
+      <select id="keySelect"></select>
+      <div class="row"><button id="revokeKeyBtn" class="danger">撤销所选 Key</button></div>
+      <label>选择一个备份</label>
+      <select id="backupSelect"></select>
+      <div class="row">
+        <button id="verifyBackupBtn">校验备份</button>
+        <input id="confirmPhrase" placeholder="恢复需输入 RESTORE OVERWRITE">
+        <button id="restoreBackupBtn" class="danger">恢复备份</button>
+      </div>
+    </section>
+    <section class="panel">
+      <h2>结果</h2>
+      <pre id="output">输入管理员 API Key 后点击“加载”。</pre>
+    </section>
+  </main>
+  <script>
+    const $ = (id) => document.getElementById(id);
+    const output = $('output');
+    const statusLabel = $('status');
+    const apiKey = () => $('apiKey').value.trim();
+    const headers = () => ({
+      'Content-Type': 'application/json',
+      'X-API-Key': apiKey(),
+      'X-Client-Id': 'pmemory-dashboard'
+    });
+    function show(value) {
+      output.classList.remove('error');
+      output.textContent = typeof value === 'string' ? value : JSON.stringify(value, null, 2);
+    }
+    function fail(error) {
+      output.textContent = '错误: ' + (error && error.message ? error.message : String(error));
+      output.classList.add('error');
+    }
+    async function request(path, options = {}) {
+      const response = await fetch(path, { ...options, headers: { ...headers(), ...(options.headers || {}) } });
+      let payload = null;
+      try { payload = await response.json(); } catch (_) { payload = null; }
+      if (!response.ok) {
+        const message = payload && payload.error ? `${payload.error.code}: ${payload.error.message}` : `HTTP ${response.status}`;
+        throw new Error(message);
+      }
+      return payload;
+    }
+    function setOptions(select, items, valueOf, labelOf) {
+      select.textContent = '';
+      for (const item of items) {
+        const option = document.createElement('option');
+        option.value = valueOf(item);
+        option.textContent = labelOf(item);
+        select.appendChild(option);
+      }
+    }
+    function populateMemories(items) {
+      setOptions($('memorySelect'), items, item => item.memory_id,
+        item => `${item.memory_id} · [${item.category}/${item.type}] ${item.compact_text || item.value}`.slice(0, 140));
+      if (items.length) {
+        $('batchIds').value = items.slice(0, 20).map(item => item.memory_id).join('\n');
+        $('editValue').value = '';
+        $('editStatus').value = items[0].status || 'ACTIVE';
+        $('editConfidence').value = items[0].confidence ?? '';
+        $('editTags').value = (items[0].tags || []).join(', ');
+      }
+    }
+    const selectedMemoryId = () => $('memorySelect').value;
+    function requireMemory() {
+      const id = selectedMemoryId();
+      if (!id) throw new Error('请先搜索或刷新记忆并选中一条');
+      return id;
+    }
+    function splitList(value) {
+      return value.split(/[\s,，;；]+/).map(item => item.trim()).filter(Boolean);
+    }
+    async function load() {
+      try {
+        const [bootstrap, health] = await Promise.all([request('/api/bootstrap'), request('/api/health')]);
+        setOptions($('searchCategory'), [{ value: '', label: '全部' }, ...bootstrap.categories.map(value => ({ value, label: value }))], x => x.value, x => x.label);
+        setOptions($('addCategory'), bootstrap.categories, value => value, value => value);
+        $('addCategory').value = 'PREFERENCES';
+        statusLabel.textContent = `${bootstrap.system} v${bootstrap.system_version} · ${health.status} · active=${health.memory_count}`;
+        show({ bootstrap, health });
+      } catch (error) { fail(error); }
+    }
+    async function search() {
+      try {
+        const payload = await request('/api/search', { method: 'POST', body: JSON.stringify({
+          query: $('query').value, category: $('searchCategory').value || undefined,
+          type: $('searchType').value || undefined, status: $('searchStatus').value,
+          detail: false, limit: Number($('limit').value || 50)
+        }) });
+        populateMemories(payload.results || []);
+        show(payload);
+      } catch (error) { fail(error); }
+    }
+    async function recent() {
+      try {
+        const params = new URLSearchParams({ status: $('searchStatus').value, limit: $('limit').value || '100', detail: 'false' });
+        if ($('searchCategory').value) params.set('category', $('searchCategory').value);
+        if ($('searchType').value) params.set('type', $('searchType').value);
+        const payload = await request('/api/memories?' + params.toString());
+        populateMemories(payload);
+        show(payload);
+      } catch (error) { fail(error); }
+    }
+    async function detail() {
+      try {
+        const payload = await request(`/api/memories/${encodeURIComponent(requireMemory())}/detail`);
+        $('editStatus').value = payload.status;
+        $('editConfidence').value = payload.confidence;
+        $('editTags').value = (payload.tags || []).join(', ');
+        $('editValue').value = payload.value;
+        show(payload);
+      } catch (error) { fail(error); }
+    }
+    async function showSource() {
+      try {
+        const memory = await request(`/api/memories/${encodeURIComponent(requireMemory())}/detail`);
+        const items = [];
+        for (const id of memory.source_ids || []) {
+          items.push(await request(`/api/sources/${encodeURIComponent(id)}`));
+        }
+        show({ memory_id: memory.memory_id, sources: items });
+      } catch (error) { fail(error); }
+    }
+    async function showHistory() {
+      try { show(await request(`/api/memories/${encodeURIComponent(requireMemory())}/history`)); }
+      catch (error) { fail(error); }
+    }
+    async function updateMemory() {
+      try {
+        const body = { reason: $('editReason').value || 'Dashboard update', status: $('editStatus').value };
+        if ($('editValue').value.trim()) body.value = $('editValue').value;
+        if ($('editConfidence').value !== '') body.confidence = Number($('editConfidence').value);
+        if ($('editTags').value.trim() !== '') body.tags = splitList($('editTags').value);
+        show(await request(`/api/memories/${encodeURIComponent(requireMemory())}`, { method: 'PUT', body: JSON.stringify(body) }));
+      } catch (error) { fail(error); }
+    }
+    async function archive(status) {
+      try {
+        show(await request(`/api/memories/${encodeURIComponent(requireMemory())}/archive`, {
+          method: 'POST', body: JSON.stringify({ status, reason: $('editReason').value || `Dashboard ${status}` })
+        }));
+      } catch (error) { fail(error); }
+    }
+    async function restoreVersion() {
+      try {
+        const version = Number($('restoreVersion').value);
+        if (!version) throw new Error('请输入版本号');
+        show(await request(`/api/memories/${encodeURIComponent(requireMemory())}/restore`, { method: 'POST', body: JSON.stringify({ version }) }));
+      } catch (error) { fail(error); }
+    }
+    async function merge() {
+      try {
+        const primary = requireMemory();
+        const duplicate = $('duplicateId').value.trim();
+        if (!duplicate) throw new Error('请输入重复记忆 ID');
+        show(await request('/api/memories/merge', { method: 'POST', body: JSON.stringify({
+          primary_id: primary, duplicate_id: duplicate, reason: $('editReason').value || 'Dashboard merge'
+        }) }));
+      } catch (error) { fail(error); }
+    }
+    async function createConflict() {
+      try {
+        show(await request('/api/conflicts', { method: 'POST', body: JSON.stringify({
+          memory_id: requireMemory(), proposed_value: $('conflictValue').value,
+          reason: $('conflictReason').value || 'Dashboard conflict'
+        }) }));
+      } catch (error) { fail(error); }
+    }
+    async function loadConflicts() {
+      try {
+        const items = await request('/api/conflicts?status=OPEN');
+        setOptions($('conflictSelect'), items, item => item.conflict_id,
+          item => `${item.conflict_id} · ${item.memory_id} · ${item.proposed_value}`.slice(0, 140));
+        show(items);
+      } catch (error) { fail(error); }
+    }
+    async function resolveConflict(resolution) {
+      try {
+        const id = $('conflictSelect').value;
+        if (!id) throw new Error('请先刷新并选择待确认冲突');
+        show(await request(`/api/conflicts/${encodeURIComponent(id)}/resolve`, {
+          method: 'POST', body: JSON.stringify({ resolution })
+        }));
+      } catch (error) { fail(error); }
+    }
+    async function batchUpdate() {
+      try {
+        const ids = splitList($('batchIds').value);
+        if (!ids.length) throw new Error('请输入至少一个记忆 ID');
+        const patch = {};
+        if ($('batchStatus').value) patch.status = $('batchStatus').value;
+        if ($('batchConfidence').value !== '') patch.confidence = Number($('batchConfidence').value);
+        if ($('batchTags').value.trim()) patch.tags = splitList($('batchTags').value);
+        show(await request('/api/memories/batch', { method: 'POST', body: JSON.stringify({
+          memory_ids: ids, patch, reason: $('editReason').value || 'Dashboard batch update'
+        }) }));
+      } catch (error) { fail(error); }
+    }
+    async function addCandidate() {
+      try {
+        const detail = JSON.parse($('addDetail').value || '{}');
+        const sourceContent = $('addSource').value.trim();
+        let sourceIds = [];
+        if (sourceContent) {
+          const created = await request('/api/sources', { method: 'POST', body: JSON.stringify({
+            kind: 'manual', title: 'Dashboard source', content: sourceContent
+          }) });
+          sourceIds = [created.source_id];
+        }
+        show(await request('/api/memories/candidates', { method: 'POST', body: JSON.stringify({
+          entity: $('addEntity').value.trim(), category: $('addCategory').value,
+          key: $('addKey').value.trim(), value: $('addValue').value.trim(), type: $('addType').value,
+          confidence: Number($('addConfidence').value || 0.7), detail, source_ids: sourceIds,
+          tags: splitList($('addTags').value), reason: $('addReason').value || 'Dashboard candidate'
+        }) }));
+      } catch (error) { fail(error); }
+    }
+    async function showClients() { try { show(await request('/api/clients')); } catch (error) { fail(error); } }
+    async function showKeys() {
+      try {
+        const keys = await request('/api/keys');
+        setOptions($('keySelect'), keys, item => item.key_id,
+          item => `${item.key_id} · ${item.label} · ${item.client_id} · ${(item.scopes || []).join(',')} · ${item.revoked_at ? '已撤销' : '有效'}`);
+        show(keys);
+      } catch (error) { fail(error); }
+    }
+    async function issueKey() {
+      try {
+        const scopes = splitList($('keyScopes').value);
+        show(await request('/api/keys', { method: 'POST', body: JSON.stringify({
+          label: $('keyLabel').value.trim() || 'Dashboard key',
+          client_id: $('keyClientId').value.trim() || 'dashboard-issued',
+          scopes
+        }) }));
+        await showKeys();
+      } catch (error) { fail(error); }
+    }
+    async function revokeKey() {
+      try {
+        const id = $('keySelect').value;
+        if (!id) throw new Error('请先刷新并选择 Key');
+        show(await request(`/api/keys/${encodeURIComponent(id)}`, { method: 'DELETE' }));
+      } catch (error) { fail(error); }
+    }
+    async function showAudit() { try { show(await request('/api/audit?limit=200')); } catch (error) { fail(error); } }
+    async function showBackups() {
+      try {
+        const backups = await request('/api/backups');
+        setOptions($('backupSelect'), backups, item => item.file,
+          item => `${item.file.split(/[\\\\/]/).pop()} · ${item.size} bytes`);
+        show(backups);
+      } catch (error) { fail(error); }
+    }
+    async function createBackup() { try { show(await request('/api/backup', { method: 'POST', body: '{}' })); await showBackups(); } catch (error) { fail(error); } }
+    async function verifyBackup() {
+      try {
+        const file = $('backupSelect').value;
+        if (!file) throw new Error('请先刷新并选择备份');
+        show(await request('/api/backup/verify', { method: 'POST', body: JSON.stringify({ file }) }));
+      } catch (error) { fail(error); }
+    }
+    async function restoreBackup() {
+      try {
+        const file = $('backupSelect').value;
+        if (!file) throw new Error('请先刷新并选择备份');
+        show(await request('/api/backup/restore', { method: 'POST', body: JSON.stringify({
+          file, confirm_phrase: $('confirmPhrase').value
+        }) }));
+      } catch (error) { fail(error); }
+    }
+    async function reindex() { try { show(await request('/api/admin/reindex', { method: 'POST', body: '{}' })); } catch (error) { fail(error); } }
+    async function deleteMemory(hard) {
+      try {
+        const params = new URLSearchParams({ hard: String(hard), reason: $('editReason').value || 'Dashboard delete' });
+        if (hard && $('purgeSources').checked) params.set('purge_sources', 'true');
+        show(await request(`/api/memories/${encodeURIComponent(requireMemory())}?${params.toString()}`, { method: 'DELETE' }));
+      } catch (error) { fail(error); }
+    }
+    $('loadBtn').onclick = load;
+    $('searchBtn').onclick = search;
+    $('recentBtn').onclick = recent;
+    $('refreshBtn').onclick = detail;
+    $('healthBtn').onclick = async () => { try { show(await request('/api/health')); } catch (error) { fail(error); } };
+    $('detailBtn').onclick = detail;
+    $('sourceBtn').onclick = showSource;
+    $('historyBtn').onclick = showHistory;
+    $('restoreBtn').onclick = restoreVersion;
+    $('updateBtn').onclick = updateMemory;
+    $('archiveBtn').onclick = () => archive('ARCHIVED');
+    $('expireBtn').onclick = () => archive('EXPIRED');
+    $('softDeleteBtn').onclick = () => deleteMemory(false);
+    $('hardDeleteBtn').onclick = () => deleteMemory(true);
+    $('mergeBtn').onclick = merge;
+    $('createConflictBtn').onclick = createConflict;
+    $('loadConflictsBtn').onclick = loadConflicts;
+    $('acceptConflictBtn').onclick = () => resolveConflict('accept');
+    $('rejectConflictBtn').onclick = () => resolveConflict('reject');
+    $('batchBtn').onclick = batchUpdate;
+    $('addBtn').onclick = addCandidate;
+    $('clientsBtn').onclick = showClients;
+    $('keysBtn').onclick = showKeys;
+    $('issueKeyBtn').onclick = issueKey;
+    $('revokeKeyBtn').onclick = revokeKey;
+    $('auditBtn').onclick = showAudit;
+    $('backupsBtn').onclick = showBackups;
+    $('backupBtn').onclick = createBackup;
+    $('verifyBackupBtn').onclick = verifyBackup;
+    $('restoreBackupBtn').onclick = restoreBackup;
+    $('reindexBtn').onclick = reindex;
+  </script>
+</body>
+</html>

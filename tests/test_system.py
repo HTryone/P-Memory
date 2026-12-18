@@ -1,0 +1,541 @@
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import uuid
+from pathlib import Path
+
+import httpx
+import uvicorn
+
+from pmemory.app import create_app
+from pmemory.config import Settings
+from pmemory.errors import NotFoundError
+from pmemory.service import MemoryService
+
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def isolated_settings() -> Settings:
+    temporary = Path(tempfile.mkdtemp(prefix="pmemory-test-"))
+    return Settings.from_env(ROOT).with_overrides(
+        root=temporary,
+        data_dir=temporary / "data",
+        backup_dir=temporary / "backups",
+        secrets_dir=temporary / ".secrets",
+        logs_dir=temporary / "logs",
+        run_dir=temporary / "run",
+        backup_key_file=temporary / ".secrets" / "backup.key",
+        host="127.0.0.1",
+    )
+
+
+def launch_server(app) -> tuple[uvicorn.Server, threading.Thread, str]:
+    config = uvicorn.Config(app, host="127.0.0.1", port=0, log_level="error", lifespan="on")
+    server = uvicorn.Server(config)
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    for _ in range(200):
+        if server.started:
+            break
+        time.sleep(0.05)
+    assert server.started
+    port = server.servers[0].sockets[0].getsockname()[1]
+    return server, thread, f"http://127.0.0.1:{port}"
+
+
+def test_direct_store_and_fts() -> None:
+    settings = isolated_settings()
+    service = MemoryService(settings)
+    source = service.store.create_source(
+        kind="conversation", title="原始证据", content="用户明确说：我的远程桌面设备是 LineageOS 24。",
+        client_id="test-client", actor_id="test-actor",
+    )
+    memory = service.store.add_memory(
+        entity="user", category="DEVICES", key="device_rom", value="LineageOS 24",
+        memory_type="FACT", status="ACTIVE", confidence=1.0, importance=0.8,
+        detail={"raw": "远程桌面 ROM", "confirmed": True}, source_ids=[source["source_id"]],
+        tags=["设备"], valid_from=None, valid_until=None, actor_id="test-actor", client_id="test-client",
+    )
+    assert memory["version"] == 1
+    result = service.store.search_memories("LineageOS 设备 ROM", detail=True)
+    assert result["count"] >= 1
+    assert result["results"][0]["memory_id"] == memory["memory_id"]
+    chinese = service.store.search_memories("远程桌面")
+    assert chinese["count"] >= 1
+    updated = service.store.update_memory(
+        memory["memory_id"], value="LineageOS 25", detail={"raw": "已升级"},
+        reason="用户纠正", actor_id="test-actor", client_id="test-client",
+    )
+    assert updated["version"] == 2
+    history = service.store.history(memory["memory_id"])
+    assert [item["version"] for item in history] == [1, 2]
+    assert service.store.get_source(source["source_id"])["content"].startswith("用户明确说")
+    restored = service.store.restore_version(memory["memory_id"], 1, "test-actor", "test-client")
+    assert restored["value"] == "LineageOS 24"
+    assert restored["version"] == 3
+    assert service.store.health()["status"] == "healthy"
+
+
+def test_http_auth_search_backup_restore() -> None:
+    settings = isolated_settings()
+    service = MemoryService(settings)
+    raw_admin, admin_record = service.keys.issue("admin", ["read", "write_candidate", "admin"], "test-admin")
+    raw_read, _ = service.keys.issue("reader", ["read"], "test-reader")
+    app = create_app(settings)
+
+    config = uvicorn.Config(app, host="127.0.0.1", port=0, log_level="error", lifespan="on")
+    server = uvicorn.Server(config)
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    for _ in range(100):
+        if server.started:
+            break
+        time.sleep(0.05)
+    assert server.started
+    port = server.servers[0].sockets[0].getsockname()[1]
+    base = f"http://127.0.0.1:{port}"
+    headers = {"X-API-Key": raw_admin, "X-Client-Id": "http-test-client"}
+
+    with httpx.Client(base_url=base, timeout=10.0) as client:
+        assert client.get("/api/health", headers=headers).status_code == 200
+        unauthorized = client.get("/api/health")
+        assert unauthorized.status_code == 401
+        bootstrap_response = client.get("/api/bootstrap", headers=headers)
+        assert bootstrap_response.status_code == 200
+        bootstrap = bootstrap_response.json()
+        assert len(bootstrap["tools"]) == 14
+
+        source = client.post(
+            "/api/sources", headers=headers,
+            json={"kind": "conversation", "title": "证据", "content": "用户要求记住：常驻城市是上海，中文关键词检索必须准确。"},
+        ).json()
+        candidate = client.post(
+            "/api/memories/candidates", headers=headers,
+            json={
+                "entity": "user", "category": "USER_PROFILE", "key": "city", "value": "上海",
+                "type": "FACT", "confidence": 1.0, "source_ids": [source["source_id"]], "tags": ["城市"],
+            },
+        ).json()
+        memory_id = candidate["memory_id"]
+
+        search = client.post(
+            "/api/search", headers=headers,
+            json={"query": "用户的常驻城市是哪里？", "limit": 10},
+        ).json()
+        assert search["count"] >= 1
+        assert search["results"][0]["memory_id"] == memory_id
+
+        detail = client.get(f"/api/memories/{memory_id}/detail", headers=headers).json()
+        assert len(detail["source_ids"]) >= 1
+        archived = client.get(f"/api/sources/{detail['source_ids'][0]}", headers=headers).json()
+        assert "上海" in archived["content"]
+
+        forbidden = client.put(
+            f"/api/memories/{memory_id}", headers={"X-API-Key": raw_read},
+            json={"value": "北京", "reason": "非法覆盖测试"},
+        )
+        assert forbidden.status_code == 403
+
+        updated = client.put(
+            f"/api/memories/{memory_id}", headers=headers,
+            json={"value": "杭州市", "reason": "用户迁居纠正"},
+        ).json()
+        assert updated["version"] == 2
+        history = client.get(f"/api/memories/{memory_id}/history", headers=headers).json()
+        assert len(history) == 2
+
+        conflict = client.post(
+            "/api/conflicts", headers=headers,
+            json={"memory_id": memory_id, "proposed_value": "苏州", "reason": "发现冲突"},
+        ).json()
+        assert client.get("/api/conflicts", headers=headers).json()[0]["conflict_id"] == conflict["conflict_id"]
+
+        initialize = client.post(
+            "/mcp/messages", headers=headers,
+            json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}},
+        ).json()
+        assert initialize["result"]["serverInfo"]["name"] == "pmemory"
+        tools = client.post(
+            "/mcp/messages", headers=headers,
+            json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+        ).json()
+        assert len(tools["result"]["tools"]) == 14
+        mcp_search = client.post(
+            "/mcp/messages", headers=headers,
+            json={
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {"name": "memory_search", "arguments": {"query": "上海 城市"}},
+            },
+        ).json()
+        assert "error" not in mcp_search
+        assert mcp_search["result"]["isError"] is False
+
+        backup = client.post("/api/backup", headers=headers, json={}).json()
+        verify = client.post(
+            "/api/backup/verify", headers=headers, json={"file": backup["backup_file"]}
+        ).json()
+        assert verify["valid"] is True
+
+        restore_response = client.post(
+            "/api/backup/restore", headers=headers,
+            json={"file": backup["backup_file"], "confirm_phrase": "RESTORE OVERWRITE"},
+        )
+        assert restore_response.status_code == 200, restore_response.text
+        restore = restore_response.json()
+        assert restore["restored_database_sha256"] == backup["database_sha256"]
+        after_response = client.get(f"/api/memories/{memory_id}", headers=headers)
+        after = after_response.json()
+        assert after_response.status_code == 200, after_response.text
+        assert after["value"] == "杭州市"
+        assert admin_record["key_id"]
+
+    server.should_exit = True
+    thread.join(timeout=5)
+
+
+def test_candidate_dedupe_conflict_and_resolution() -> None:
+    settings = isolated_settings()
+    service = MemoryService(settings)
+    store = service.store
+    extra_source = store.create_source(
+        kind="conversation", title="原始对话", content="用户明确说自己使用 VS Code，并偏好深色主题。",
+        client_id="client-a", actor_id="actor-a",
+    )
+    first = store.add_candidate(
+        entity="user", category="PREFERENCES", key="editor", value="VS Code",
+        memory_type="PREFERENCE", detail={"theme": "dark"}, source_ids=[extra_source["source_id"]],
+        tags=["工具"], confidence=1.0, reason="用户明确说明", actor_id="actor-a", client_id="client-a",
+    )
+    assert first["candidate_status"] == "CREATED"
+    assert extra_source["source_id"] in first["source_ids"]
+    assert len(first["source_ids"]) == 2
+
+    duplicate = store.add_candidate(
+        entity="user", category="PREFERENCES", key="editor", value="VS Code",
+        memory_type="PREFERENCE", detail={"font_size": 14}, source_ids=[],
+        tags=["编辑器"], confidence=1.0, reason="再次确认", actor_id="actor-b", client_id="client-b",
+    )
+    assert duplicate["candidate_status"] == "DUPLICATE_MERGED"
+    assert duplicate["memory_id"] == first["memory_id"]
+    assert duplicate["version"] == 2
+    assert len(duplicate["source_ids"]) == 3
+    assert duplicate["detail"]["theme"] == "dark"
+    assert duplicate["detail"]["font_size"] == 14
+    assert set(duplicate["tags"]) == {"工具", "编辑器"}
+
+    conflict = store.add_candidate(
+        entity="user", category="PREFERENCES", key="editor", value="JetBrains",
+        memory_type="FACT", detail={"why": "用户说改用 JetBrains"}, source_ids=[],
+        tags=["工具"], confidence=0.99, reason="与现有记忆冲突", actor_id="actor-b", client_id="client-b",
+    )
+    assert conflict["status"] == "CONFLICT"
+    assert conflict["candidate_status"] == "CONFLICT_CREATED"
+    assert conflict["memory_id"] == first["memory_id"]
+    assert store.get_memory(first["memory_id"])["value"] == "VS Code"
+
+    rejected = store.resolve_conflict(
+        conflict["conflict"]["conflict_id"], resolution="reject", actor_id="admin", client_id="ui",
+    )
+    assert rejected["status"] == "REJECTED"
+    assert store.get_memory(first["memory_id"])["value"] == "VS Code"
+
+    conflict2 = store.add_candidate(
+        entity="user", category="PREFERENCES", key="editor", value="JetBrains",
+        memory_type="FACT", detail={"why": "用户明确纠正"}, source_ids=[],
+        tags=["工具"], confidence=0.99, reason="用户明确纠正", actor_id="actor-b", client_id="client-b",
+    )
+    accepted = store.resolve_conflict(
+        conflict2["conflict"]["conflict_id"], resolution="accept", actor_id="admin", client_id="ui",
+    )
+    assert accepted["status"] == "RESOLVED"
+    memory = store.get_memory(first["memory_id"])
+    assert memory["value"] == "JetBrains"
+    assert memory["version"] == 3
+    assert memory["detail"]["theme"] == "dark"
+    assert memory["detail"]["why"] == "用户明确纠正"
+    assert len(memory["source_ids"]) == 4
+    events = [item["event"] for item in store.history(first["memory_id"])]
+    assert events == ["ADD", "MERGE_SOURCE", "CONFLICT_ACCEPT"]
+
+    low_confidence = store.add_candidate(
+        entity="user", category="PREFERENCES", key="drink", value="tea",
+        memory_type="FACT", detail={}, source_ids=[], tags=[], confidence=0.5,
+        reason="低置信度推断", actor_id="actor-b", client_id="client-b",
+    )
+    assert low_confidence["type"] == "INFERENCE"
+
+
+def test_merge_delete_batch_and_reindex() -> None:
+    settings = isolated_settings()
+    service = MemoryService(settings)
+    store = service.store
+    first_source = store.create_source(
+        kind="conversation", title="来源一", content="用户使用 Python 开发。",
+        client_id="client-a", actor_id="actor-a",
+    )
+    second_source = store.create_source(
+        kind="conversation", title="来源二", content="用户使用 Python 3 开发工具。",
+        client_id="client-b", actor_id="actor-b",
+    )
+    first = store.add_memory(
+        entity="user", category="TECHNICAL", key="language", value="Python", memory_type="FACT",
+        status="ACTIVE", confidence=1.0, importance=0.6, detail={"note": "主语言"},
+        source_ids=[first_source["source_id"]], tags=["Dev"], valid_from=None, valid_until=None,
+        actor_id="actor-a", client_id="client-a",
+    )
+    second = store.add_memory(
+        entity="user", category="TECHNICAL", key="language_copy", value="Python 3", memory_type="FACT",
+        status="ACTIVE", confidence=0.9, importance=0.4, detail={"extra": True},
+        source_ids=[second_source["source_id"]], tags=["coding"], valid_from=None, valid_until=None,
+        actor_id="actor-b", client_id="client-b",
+    )
+    merged = service.merge(
+        first["memory_id"], second["memory_id"], reason="合并重复语言记忆",
+        actor_id="admin", client_id="ui",
+    )
+    assert set(merged["primary"]["source_ids"]) == {first_source["source_id"], second_source["source_id"]}
+    assert merged["primary"]["detail"]["merged_from"] == [second["memory_id"]]
+    assert "dev" in merged["primary"]["tags"] and "coding" in merged["primary"]["tags"]
+    assert merged["archived_duplicate"]["status"] == "ARCHIVED"
+    assert [item["event"] for item in store.history(second["memory_id"])][-1] == "UPDATE"
+
+    restored = store.restore_version(second["memory_id"], 1, "admin", "ui")
+    assert restored["status"] == "ACTIVE"
+    assert restored["value"] == "Python 3"
+
+    soft_deleted = store.delete_memory(
+        second["memory_id"], hard=False, reason="用户要求删除", actor_id="admin", client_id="ui",
+    )
+    assert soft_deleted["status"] == "DELETED"
+    assert soft_deleted["deleted"] is True
+    assert store.search_memories("Python", status="ACTIVE")["count"] == 1
+
+    third_source = store.create_source(
+        kind="manual", title="待彻底删除", content="彻底删除测试来源",
+        client_id="admin", actor_id="admin",
+    )
+    third = store.add_memory(
+        entity="user", category="EPISODES", key="temp_secret", value="TempSecretKeyword",
+        memory_type="FACT", status="ACTIVE", confidence=1.0, importance=0.5, detail={},
+        source_ids=[third_source["source_id"]], tags=[], valid_from=None, valid_until=None,
+        actor_id="admin", client_id="ui",
+    )
+    fourth = store.add_memory(
+        entity="user", category="PENDING_TASKS", key="task_a", value="整理备份",
+        memory_type="GOAL", status="ACTIVE", confidence=0.8, importance=0.5, detail={},
+        source_ids=[], tags=[], valid_from=None, valid_until=None, actor_id="admin", client_id="ui",
+    )
+    fifth = store.add_memory(
+        entity="user", category="PENDING_TASKS", key="task_b", value="检查索引",
+        memory_type="GOAL", status="ACTIVE", confidence=0.8, importance=0.5, detail={},
+        source_ids=[], tags=[], valid_from=None, valid_until=None, actor_id="admin", client_id="ui",
+    )
+    batch = store.batch_update(
+        [fourth["memory_id"], fifth["memory_id"], "mem_missing"],
+        patch={"tags": ["Batch Tag"], "confidence": 0.9}, reason="批量整理",
+        actor_id="admin", client_id="ui",
+    )
+    assert batch["updated_count"] == 2
+    assert batch["error_count"] == 1
+    assert all(item["tags"] == ["batch-tag"] and item["confidence"] == 0.9 for item in batch["updated"])
+
+    health = store.rebuild_index(actor_id="admin", client_id="ui")
+    assert health["status"] == "healthy" and health["fts5"] == "ok"
+    assert store.search_memories("Python 主语言")["count"] >= 1
+    assert store.search_memories("TempSecretKeyword")["count"] == 1
+
+    purged = store.delete_memory(
+        third["memory_id"], hard=True, purge_sources=True, reason="用户要求物理删除",
+        actor_id="admin", client_id="ui",
+    )
+    assert purged["hard"] is True
+    assert third_source["source_id"] in purged["purged_sources"]
+    assert store.search_memories("TempSecretKeyword")["count"] == 0
+    for loader, argument in ((store.get_memory, third["memory_id"]), (store.get_source, third_source["source_id"])):
+        try:
+            loader(argument)
+            raise AssertionError("resource should have been purged")
+        except NotFoundError:
+            pass
+
+
+def test_rate_limit_and_request_validation() -> None:
+    settings = isolated_settings().with_overrides(
+        rate_read=2, rate_write=2, rate_admin=2, rate_auth_fail=2, rate_window_seconds=60,
+    )
+    service = MemoryService(settings)
+    raw_admin, _ = service.keys.issue("admin", ["read", "write_candidate", "admin"], "test-admin")
+    app = create_app(settings)
+    server, thread, base = launch_server(app)
+    headers = {"X-API-Key": raw_admin, "X-Client-Id": "rate-limit-client"}
+    try:
+        with httpx.Client(base_url=base, timeout=10.0) as client:
+            malformed = client.post("/api/sources", headers=headers, content="{not-json")
+            assert malformed.status_code == 422, malformed.text
+            assert malformed.json()["error"]["code"] == "VALIDATION_ERROR"
+            assert client.get("/api/health", headers=headers).status_code == 200
+            assert client.get("/api/health", headers=headers).status_code == 200
+            limited = client.get("/api/health", headers=headers)
+            assert limited.status_code == 429, limited.text
+            assert limited.json()["error"]["code"] == "RATE_LIMITED"
+            assert limited.headers.get("Retry-After") == "60"
+            assert client.get("/api/health", headers={"X-API-Key": "pm_invalid"}).status_code == 401
+            assert client.get("/api/health", headers={"X-API-Key": "pm_invalid"}).status_code == 401
+            assert client.get("/api/health", headers={"X-API-Key": "pm_invalid"}).status_code == 429
+            mcp_parse = client.post("/mcp/messages", content="{not-json")
+            assert mcp_parse.status_code == 400
+            assert mcp_parse.json()["error"]["code"] == -32700
+    finally:
+        server.should_exit = True
+        thread.join(timeout=5)
+
+
+def test_mcp_stdio_two_clients_and_permissions() -> None:
+    settings = isolated_settings()
+    service = MemoryService(settings)
+    raw_admin, _ = service.keys.issue("admin", ["read", "write_candidate", "admin"], "admin-client")
+    raw_a, record_a = service.keys.issue("ai-a", ["read", "write_candidate"], "ai-client-a")
+    raw_b, _ = service.keys.issue("ai-b", ["read", "write_candidate"], "ai-client-b")
+    raw_read, _ = service.keys.issue("reader", ["read"], "reader-client")
+    app = create_app(settings)
+    server, thread, base = launch_server(app)
+    processes: list[subprocess.Popen] = []
+
+    def spawn(api_key: str, client_id: str) -> subprocess.Popen:
+        env = os.environ.copy()
+        env["PYTHONPATH"] = str(ROOT) + os.pathsep + env.get("PYTHONPATH", "")
+        env["PYTHONIOENCODING"] = "utf-8"
+        env["PMEMORY_URL"] = base
+        env["PMEMORY_API_KEY"] = api_key
+        env["PMEMORY_CLIENT_ID"] = client_id
+        process = subprocess.Popen(
+            [sys.executable, "-m", "pmemory.mcp_stdio"],
+            cwd=str(ROOT), env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True, encoding="utf-8",
+        )
+        processes.append(process)
+        return process
+
+    def rpc(process: subprocess.Popen, payload: dict) -> dict:
+        process.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
+        process.stdin.flush()
+        line = process.stdout.readline()
+        assert line, process.stderr.read()
+        return json.loads(line)
+
+    def tool_result(response: dict) -> tuple[bool, object]:
+        result = response["result"]
+        payload = json.loads(result["content"][0]["text"])
+        return bool(result.get("isError")), payload
+
+    try:
+        client_a = spawn(raw_a, "ai-client-a")
+        client_b = spawn(raw_b, "ai-client-b")
+        client_reader = spawn(raw_read, "reader-client")
+
+        initialized = rpc(client_a, {
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": "2025-06-18", "clientInfo": {"name": "test-a", "version": "1.0"}},
+        })
+        assert initialized["result"]["serverInfo"]["name"] == "pmemory"
+        tools = rpc(client_a, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+        assert len(tools["result"]["tools"]) == 14
+        bootstrap = rpc(client_a, {
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {"name": "memory_bootstrap", "arguments": {}},
+        })
+        is_error, bootstrap_payload = tool_result(bootstrap)
+        assert is_error is False and bootstrap_payload["system"] == "P-Memory"
+        assert len(bootstrap_payload["tools"]) == 14
+        registered_a = rpc(client_a, {
+            "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+            "params": {"name": "memory_register_client", "arguments": {
+                "client_id": "ai-client-a", "client_version": "1.0", "capabilities": ["tools"],
+            }},
+        })
+        assert tool_result(registered_a)[0] is False
+        candidate_response = rpc(client_a, {
+            "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+            "params": {"name": "memory_add_candidate", "arguments": {
+                "entity": "user", "category": "DEVICES", "key": "tablet_os",
+                "value": "Redmi Pad SE 红米平板", "type": "FACT", "confidence": 1.0,
+                "detail": {"note": "用户明确说明的设备"}, "tags": ["设备"], "reason": "用户明确说明",
+            }},
+        })
+        error_flag, candidate = tool_result(candidate_response)
+        assert error_flag is False and candidate["candidate_status"] == "CREATED"
+        memory_id = candidate["memory_id"]
+
+        initialized_b = rpc(client_b, {
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": "2025-06-18", "clientInfo": {"name": "test-b", "version": "1.0"}},
+        })
+        assert initialized_b["result"]["serverInfo"]["name"] == "pmemory"
+        rpc(client_b, {
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": "memory_register_client", "arguments": {
+                "client_id": "ai-client-b", "client_version": "2.0", "capabilities": ["tools", "resources"],
+            }},
+        })
+        search_response = rpc(client_b, {
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {"name": "memory_search", "arguments": {"query": "红米平板设备"}},
+        })
+        search_error, search_payload = tool_result(search_response)
+        assert search_error is False
+        assert search_payload["count"] >= 1
+        assert search_payload["results"][0]["memory_id"] == memory_id
+        recent_response = rpc(client_b, {
+            "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+            "params": {"name": "memory_get_recent", "arguments": {"limit": 10}},
+        })
+        recent_error, recent = tool_result(recent_response)
+        assert recent_error is False and recent[0]["memory_id"] == memory_id
+
+        denied_write = rpc(client_reader, {
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "memory_add_candidate", "arguments": {
+                "entity": "user", "category": "DEVICES", "key": "x", "value": "y",
+            }},
+        })
+        denied_error, denied_payload = tool_result(denied_write)
+        assert denied_error is True and denied_payload["error"]["code"] == "FORBIDDEN"
+        allowed_read = rpc(client_reader, {
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": "memory_search", "arguments": {"query": "红米平板"}},
+        })
+        allowed_error, allowed_payload = tool_result(allowed_read)
+        assert allowed_error is False and allowed_payload["count"] >= 1
+
+        admin_headers = {"X-API-Key": raw_admin, "X-Client-Id": "admin-client"}
+        with httpx.Client(base_url=base, timeout=10.0) as client:
+            clients = client.get("/api/clients", headers=admin_headers).json()
+            client_ids = {item["client_id"]: item for item in clients}
+            assert client_ids["ai-client-a"]["registered"] is True
+            assert client_ids["ai-client-b"]["registered"] is True
+            assert client_ids["ai-client-b"]["capabilities"] == ["tools", "resources"]
+            revoked = client.delete(f"/api/keys/{record_a['key_id']}", headers=admin_headers)
+            assert revoked.status_code == 200
+        revoked_call = rpc(client_a, {
+            "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+            "params": {"name": "memory_health", "arguments": {}},
+        })
+        revoked_error, revoked_payload = tool_result(revoked_call)
+        assert revoked_error is True and revoked_payload["error"]["code"] == "UNAUTHORIZED"
+    finally:
+        for process in processes:
+            try:
+                if process.stdin:
+                    process.stdin.close()
+                process.wait(timeout=5)
+            except Exception:
+                process.kill()
+        server.should_exit = True
+        thread.join(timeout=5)
