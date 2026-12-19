@@ -4,7 +4,9 @@ import argparse
 import json
 import os
 import sys
+from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 
@@ -25,6 +27,11 @@ def parse_args() -> argparse.Namespace:
         "--domain",
         default=os.environ.get("PMEMORY_DOMAIN", "") or os.environ.get("PMEMORY_DEFAULT_DOMAIN", ""),
         help="Bind this bridge to a business domain (visible: this domain plus general).",
+    )
+    parser.add_argument(
+        "--workspace",
+        default=os.environ.get("PMEMORY_WORKSPACE", ""),
+        help="Absolute workspace path; defaults to the bridge process cwd when no explicit domain is pinned.",
     )
     parser.add_argument("--timeout", type=float, default=float(os.environ.get("PMEMORY_TIMEOUT", "30")))
     return parser.parse_args()
@@ -49,6 +56,10 @@ def main() -> int:
     domain = str(args.domain or "").strip().lower()
     if domain:
         headers["X-P-Memory-Domain"] = domain
+    explicit_workspace = str(args.workspace or "").strip()
+    workspace = explicit_workspace or ("" if domain else str(Path.cwd()))
+    if workspace:
+        headers["X-P-Memory-Workspace"] = quote(workspace, safe="")
     with httpx.Client(timeout=args.timeout) as client:
         for raw_line in sys.stdin:
             line = raw_line.strip()

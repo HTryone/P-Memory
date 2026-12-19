@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import os
+import threading
 import time
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager
@@ -17,11 +18,24 @@ from fastapi.staticfiles import StaticFiles
 
 from pmemory import __version__, MEMORY_PROTOCOL_VERSION, SYSTEM_NAME
 from pmemory.config import Settings
-from pmemory.errors import AppError, ForbiddenError, RateLimitError, UnauthorizedError, ValidationError
+from pmemory.errors import (
+    AppError,
+    ConflictError,
+    ForbiddenError,
+    RateLimitError,
+    UnauthorizedError,
+    ValidationError,
+)
+from pmemory.scope import (
+    DomainScope,
+    assert_memory_visible,
+    assert_source_visible,
+    assert_sources_visible,
+    resolve_scope,
+)
 from pmemory.security import Principal, VALID_SCOPES
 from pmemory.service import MemoryService
-from pmemory.store import DEFAULT_DOMAIN, expand_visible_domains, normalize_domain
-from pmemory.timeutil import now_iso
+from pmemory.timeutil import now_iso, now_utc, parse_time
 
 
 LOGGER = logging.getLogger("pmemory")
@@ -65,11 +79,61 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         "manage_vocabulary": settings.rate_admin,
         "admin": settings.rate_admin,
     }
+    maintenance_stop = threading.Event()
+
+    def maintenance_delay() -> float:
+        interval = float(settings.maintenance_interval_seconds)
+        last_run = service.store.get_meta("maintenance_last_run")
+        if not last_run:
+            return interval
+        try:
+            elapsed = (now_utc() - parse_time(last_run)).total_seconds()
+        except AppError:
+            return interval
+        return max(0.0, interval - elapsed)
+
+    def maintenance_loop() -> None:
+        while not maintenance_stop.is_set():
+            delay = maintenance_delay()
+            if delay > 0 and maintenance_stop.wait(delay):
+                return
+            if maintenance_stop.is_set():
+                return
+            try:
+                report = service.run_maintenance(
+                    dry_run=False,
+                    actor_id="system",
+                    client_id="maintenance-scheduler",
+                )
+                LOGGER.info(
+                    "P-Memory maintenance complete: merged=%s adjusted=%s",
+                    report["consolidation"]["merged_count"],
+                    report["evolution"]["adjusted_count"],
+                )
+            except ConflictError:
+                LOGGER.info("P-Memory maintenance skipped: another run is active")
+                if maintenance_stop.wait(5.0):
+                    return
+            except Exception:
+                LOGGER.exception("P-Memory periodic maintenance failed")
+                if maintenance_stop.wait(min(300.0, float(settings.maintenance_interval_seconds))):
+                    return
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         LOGGER.info("P-Memory starting: version=%s db=%s", __version__, settings.db_path)
+        maintenance_thread: threading.Thread | None = None
+        if settings.maintenance_enabled:
+            maintenance_thread = threading.Thread(
+                target=maintenance_loop,
+                name="pmemory-maintenance",
+                daemon=True,
+            )
+            maintenance_thread.start()
         yield
+        maintenance_stop.set()
+        if maintenance_thread is not None:
+            maintenance_thread.join(timeout=3.0)
         LOGGER.info("P-Memory stopping")
 
     app = FastAPI(
@@ -206,61 +270,35 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         explicit = str(request.headers.get("x-client-id", "")).strip()
         return explicit or actor.client_id
 
-    def domain_scope(request: Request) -> str | None:
-        raw = str(request.headers.get("x-p-memory-domain", "")).strip()
-        return normalize_domain(raw) if raw else None
+    def request_scope(request: Request, workspace: str | None = None) -> DomainScope:
+        return resolve_scope(service.store, request.headers, workspace)
 
-    def _scope_forbidden(domain: str, scope: str) -> ForbiddenError:
-        visible = expand_visible_domains(scope) or [DEFAULT_DOMAIN]
-        return ForbiddenError(
-            f"Domain '{domain}' is outside the current workspace scope '{scope}'. "
-            f"Visible domains: {', '.join(visible)}."
-        )
+    def _read_filters(
+        request: Request,
+        explicit_domain: Any,
+        workspace: str | None = None,
+    ) -> tuple[str | None, list[str] | None]:
+        return request_scope(request, workspace).read_filter(explicit_domain)
 
-    def _read_filters(request: Request, explicit_domain: Any) -> tuple[str | None, list[str] | None]:
-        scope = domain_scope(request)
-        explicit = str(explicit_domain or "").strip()
-        if not scope:
-            return (normalize_domain(explicit) if explicit else None), None
-        visible = expand_visible_domains(scope) or [DEFAULT_DOMAIN]
-        if explicit:
-            chosen = normalize_domain(explicit)
-            if chosen not in visible:
-                raise _scope_forbidden(chosen, scope)
-            return chosen, None
-        return None, visible
+    def _write_domain(request: Request, explicit_domain: Any, workspace: str | None = None) -> str:
+        return request_scope(request, workspace).write_domain(explicit_domain)
 
-    def _write_domain(request: Request, explicit_domain: Any) -> str:
-        scope = domain_scope(request)
-        explicit = str(explicit_domain or "").strip()
-        if not scope:
-            return normalize_domain(explicit) if explicit else DEFAULT_DOMAIN
-        visible = expand_visible_domains(scope) or [DEFAULT_DOMAIN]
-        chosen = normalize_domain(explicit) if explicit else scope
-        if chosen not in visible:
-            raise _scope_forbidden(chosen, scope)
-        return chosen
+    def _propose_domain(request: Request, explicit_domain: Any, workspace: str | None = None) -> str:
+        return request_scope(request, workspace).propose_domain(explicit_domain)
 
-    def _propose_domain(request: Request, explicit_domain: Any) -> str:
-        scope = domain_scope(request)
-        explicit = str(explicit_domain or "").strip()
-        if not scope:
-            return normalize_domain(explicit) if explicit else DEFAULT_DOMAIN
-        visible = expand_visible_domains(scope) or [DEFAULT_DOMAIN]
-        chosen = normalize_domain(explicit) if explicit else scope
-        known = {item["domain"] for item in service.store.list_domains(include_archived=True)}
-        if chosen in known and chosen not in visible:
-            raise _scope_forbidden(chosen, scope)
-        return chosen
+    def _assert_memory_visible(
+        request: Request,
+        memory_id: str,
+        workspace: str | None = None,
+    ) -> None:
+        assert_memory_visible(service.store, request_scope(request, workspace), memory_id)
 
-    def _assert_memory_visible(request: Request, memory_id: str) -> None:
-        scope = domain_scope(request)
-        if not scope:
-            return
-        memory = service.store.get_memory(memory_id, detail=False)
-        visible = expand_visible_domains(scope) or [DEFAULT_DOMAIN]
-        if memory.get("domain") not in visible:
-            raise _scope_forbidden(str(memory.get("domain") or ""), scope)
+    def _assert_source_visible(
+        request: Request,
+        source_id: str,
+        workspace: str | None = None,
+    ) -> None:
+        assert_source_visible(service.store, request_scope(request, workspace), source_id)
 
     def _noop(_request: Request) -> None:
         return None
@@ -280,11 +318,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def bootstrap(
         request: Request,
         compact_limit: int = 100,
+        workspace: str | None = None,
         actor: Principal = Depends(require_read),
     ):
         return service.bootstrap(
             client(request, actor), actor, compact_limit=compact_limit,
-            domain_scope=domain_scope(request),
+            scope_context=request_scope(request, workspace),
             service_url=str(request.base_url).rstrip("/"),
         )
 
@@ -292,9 +331,104 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def first_read(
         request: Request,
         limit: int = 100,
+        workspace: str | None = None,
         actor: Principal = Depends(require_read),
     ):
-        return service.first_read(client(request, actor), limit, domain_scope=domain_scope(request))
+        return service.first_read(
+            client(request, actor),
+            limit,
+            scope_context=request_scope(request, workspace),
+        )
+
+    @app.get("/api/workspaces")
+    def list_workspaces(
+        include_inactive: bool = False,
+        _actor: Principal = Depends(require_manage_vocabulary),
+    ):
+        bindings = service.workspace_bindings(include_inactive=include_inactive)
+        return {"count": len(bindings), "bindings": bindings}
+
+    @app.post("/api/workspaces/bind")
+    def bind_workspace(request: Request, actor: Principal = Depends(require_manage_vocabulary)):
+        payload = body(request)
+        workspace = str(payload.get("workspace") or "").strip()
+        if not workspace:
+            raise ValidationError("workspace is required.")
+        return service.bind_workspace(
+            workspace,
+            str(payload.get("domain") or ""),
+            domain_name=str(payload.get("domain_name") or payload.get("name") or ""),
+            domain_description=str(payload.get("domain_description") or payload.get("description") or ""),
+            force=bool(payload.get("force", False)),
+            reason=str(payload.get("reason") or "Bound through REST"),
+            actor_id=actor.key_id,
+            client_id=client(request, actor),
+        )
+
+    @app.post("/api/workspaces/unbind")
+    def unbind_workspace(request: Request, actor: Principal = Depends(require_manage_vocabulary)):
+        payload = body(request)
+        workspace = str(payload.get("workspace") or "").strip()
+        if not workspace:
+            raise ValidationError("workspace is required.")
+        return service.unbind_workspace(
+            workspace,
+            reason=str(payload.get("reason") or "Unbound via REST"),
+            actor_id=actor.key_id,
+            client_id=client(request, actor),
+        )
+
+    def maintenance_domains(request: Request, workspace: str | None = None) -> list[str] | None:
+        return request_scope(request, workspace).visible
+
+    @app.get("/api/maintenance/status")
+    def maintenance_status(
+        request: Request,
+        workspace: str | None = None,
+        _actor: Principal = Depends(require_read),
+    ):
+        return service.maintenance_status(domains=maintenance_domains(request, workspace))
+
+    @app.post("/api/maintenance/run")
+    def run_maintenance(
+        request: Request,
+        actor: Principal = Depends(require_manage_memory),
+    ):
+        payload = body(request)
+        return service.run_maintenance(
+            dry_run=bool(payload.get("dry_run", True)),
+            threshold=float(payload.get("threshold", 0.86)),
+            domains=maintenance_domains(request, payload.get("workspace")),
+            actor_id=actor.key_id,
+            client_id=client(request, actor),
+        )
+
+    @app.post("/api/maintenance/consolidate")
+    def consolidate_memories(
+        request: Request,
+        actor: Principal = Depends(require_manage_memory),
+    ):
+        payload = body(request)
+        return service.consolidate(
+            dry_run=bool(payload.get("dry_run", True)),
+            threshold=float(payload.get("threshold", 0.86)),
+            domains=maintenance_domains(request, payload.get("workspace")),
+            actor_id=actor.key_id,
+            client_id=client(request, actor),
+        )
+
+    @app.post("/api/maintenance/evolve")
+    def evolve_memories(
+        request: Request,
+        actor: Principal = Depends(require_manage_memory),
+    ):
+        payload = body(request)
+        return service.evolve(
+            dry_run=bool(payload.get("dry_run", True)),
+            domains=maintenance_domains(request, payload.get("workspace")),
+            actor_id=actor.key_id,
+            client_id=client(request, actor),
+        )
 
     @app.get("/api/instructions")
     def list_instructions(_actor: Principal = Depends(require_read)):
@@ -358,12 +492,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         missing = [item for item in required if not payload.get(item)]
         if missing:
             raise ValidationError(f"Missing required fields: {', '.join(missing)}")
+        context = request_scope(request, payload.get("workspace"))
+        assert_sources_visible(service.store, context, payload.get("source_ids") or [])
+        if payload.get("supersedes"):
+            _assert_memory_visible(request, str(payload["supersedes"]), payload.get("workspace"))
         result = service.store.add_candidate(
-            domain=_write_domain(request, payload.get("domain")),
+            domain=_write_domain(request, payload.get("domain"), payload.get("workspace")),
             entity=str(payload["entity"]), category=str(payload["category"]), key=str(payload["key"]),
             value=str(payload["value"]), memory_type=str(payload.get("type") or "INFERENCE"),
             detail=dict(payload.get("detail") or {}), source_ids=list(payload.get("source_ids") or []),
             tags=list(payload.get("tags") or []), confidence=float(payload.get("confidence", 0.7)),
+            importance=payload.get("importance"),
+            supersedes=payload.get("supersedes"),
             reason=str(payload.get("reason") or "Candidate submitted by AI client"),
             actor_id=actor.key_id, client_id=client(request, actor),
             auto_register_terms=actor.has("manage_vocabulary"),
@@ -373,7 +513,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/api/search")
     def search(request: Request, actor: Principal = Depends(require_read)):
         payload = body(request)
-        domain, domains = _read_filters(request, payload.get("domain"))
+        domain, domains = _read_filters(request, payload.get("domain"), payload.get("workspace"))
         return service.store.search_memories(
             str(payload.get("query") or ""),
             domain=domain, domains=domains,
@@ -386,6 +526,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             valid_until=payload.get("valid_until"),
             limit=min(int(payload.get("limit", 20)), 100),
             detail=bool(payload.get("detail", False)),
+            record_usage=True,
         )
 
     @app.get("/api/memories")
@@ -399,9 +540,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         tag: str | None = None,
         limit: int = 100,
         detail: bool = False,
+        workspace: str | None = None,
         _actor: Principal = Depends(require_read),
     ):
-        domain, domains = _read_filters(request, domain)
+        domain, domains = _read_filters(request, domain, workspace)
         return service.store.list_memories(
             domain=domain, domains=domains, category=category, memory_type=type, status=status,
             entity=entity, tag=tag,
@@ -413,52 +555,72 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         memory_id: str,
         request: Request,
         detail: bool = False,
+        workspace: str | None = None,
         _actor: Principal = Depends(require_read),
     ):
-        _assert_memory_visible(request, memory_id)
-        return service.store.get_memory(memory_id, detail=detail)
+        _assert_memory_visible(request, memory_id, workspace)
+        result = service.store.get_memory(memory_id, detail=detail)
+        service.store.record_usage([memory_id])
+        return result
 
     @app.get("/api/memories/{memory_id}/detail")
     def get_memory_detail(
         memory_id: str,
         request: Request,
+        workspace: str | None = None,
         _actor: Principal = Depends(require_read),
     ):
-        _assert_memory_visible(request, memory_id)
-        return service.store.get_memory(memory_id, detail=True)
+        _assert_memory_visible(request, memory_id, workspace)
+        result = service.store.get_memory(memory_id, detail=True)
+        service.store.record_usage([memory_id])
+        return result
 
     @app.get("/api/memories/{memory_id}/history")
     def memory_history(
         memory_id: str,
         request: Request,
+        workspace: str | None = None,
         _actor: Principal = Depends(require_read),
     ):
-        _assert_memory_visible(request, memory_id)
+        _assert_memory_visible(request, memory_id, workspace)
         return service.store.history(memory_id)
 
     @app.get("/api/sources/{source_id}")
     def get_source(
         source_id: str,
+        request: Request,
+        workspace: str | None = None,
         _actor: Principal = Depends(require_read),
     ):
+        _assert_source_visible(request, source_id, workspace)
         return service.store.get_source(source_id)
 
     @app.post("/api/sources")
     def create_source(request: Request, actor: Principal = Depends(require_write_candidate)):
         payload = body(request)
+        domain = _write_domain(
+            request, payload.get("domain"), payload.get("workspace")
+        )
         return service.store.create_source(
             kind=str(payload.get("kind") or "message"), title=str(payload.get("title") or ""),
             content=str(payload.get("content") or ""), client_id=client(request, actor),
+            domain=domain,
             actor_id=actor.key_id, metadata=dict(payload.get("metadata") or {}),
             captured_at=payload.get("captured_at"), redacted=bool(payload.get("redacted", True)),
         )
 
     @app.get("/api/sources")
     def list_sources(
+        request: Request,
         limit: int = 100,
+        workspace: str | None = None,
         _actor: Principal = Depends(require_read),
     ):
-        return service.store.list_sources(limit=min(max(limit, 1), 500))
+        context = request_scope(request, workspace)
+        return service.store.list_sources(
+            limit=min(max(limit, 1), 500),
+            domains=context.visible,
+        )
 
     @app.get("/api/vocabulary")
     def get_vocabulary(
@@ -467,9 +629,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         dimension: str | None = None,
         status: str = "ACTIVE",
         category: str | None = None,
+        workspace: str | None = None,
         _actor: Principal = Depends(require_read),
     ):
-        domain, domains = _read_filters(request, domain)
+        domain, domains = _read_filters(request, domain, workspace)
         return service.store.list_vocabulary(
             domain=domain, domains=domains, dimension=dimension, status=status, category=category
         )
@@ -479,9 +642,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         request: Request,
         status: str = "PENDING",
         domain: str | None = None,
+        workspace: str | None = None,
         _actor: Principal = Depends(require_read),
     ):
-        domain, domains = _read_filters(request, domain)
+        domain, domains = _read_filters(request, domain, workspace)
         return service.store.list_vocabulary(domain=domain, domains=domains, status=status)
 
     @app.post("/api/vocabulary/domains")
@@ -498,7 +662,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def propose_vocabulary_term(request: Request, actor: Principal = Depends(require_propose_term)):
         payload = body(request)
         return service.store.propose_term(
-            domain=_propose_domain(request, payload.get("domain")),
+            domain=_propose_domain(request, payload.get("domain"), payload.get("workspace")),
             dimension=str(payload.get("dimension") or ""),
             canonical_name=str(payload.get("canonical_name") or ""),
             category=payload.get("category"),
@@ -519,6 +683,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         term_id: str, request: Request, actor: Principal = Depends(require_manage_vocabulary)
     ):
         payload = body(request)
+        context = request_scope(request, payload.get("workspace"))
+        if context.state != "unscoped":
+            context.assert_domain_visible(str(service.store.get_term(term_id)["domain"]))
         return service.store.approve_term(
             term_id, actor_id=actor.key_id, client_id=client(request, actor),
             reason=str(payload.get("reason") or "Approved via REST"),
@@ -529,6 +696,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         term_id: str, request: Request, actor: Principal = Depends(require_manage_vocabulary)
     ):
         payload = body(request)
+        context = request_scope(request, payload.get("workspace"))
+        if context.state != "unscoped":
+            context.assert_domain_visible(str(service.store.get_term(term_id)["domain"]))
         return service.store.reject_term(
             term_id, actor_id=actor.key_id, client_id=client(request, actor),
             reason=str(payload.get("reason") or "Rejected via REST"),
@@ -539,6 +709,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         term_id: str, request: Request, actor: Principal = Depends(require_manage_vocabulary)
     ):
         payload = body(request)
+        context = request_scope(request, payload.get("workspace"))
+        if context.state != "unscoped":
+            context.assert_domain_visible(str(service.store.get_term(term_id)["domain"]))
         changes: dict[str, Any] = {}
         if payload.get("canonical_name") is not None:
             changes["canonical_name"] = payload["canonical_name"]
@@ -557,6 +730,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         term_id: str, request: Request, actor: Principal = Depends(require_manage_vocabulary)
     ):
         payload = body(request)
+        context = request_scope(request, payload.get("workspace"))
+        if context.state != "unscoped":
+            context.assert_domain_visible(str(service.store.get_term(term_id)["domain"]))
         return service.store.deprecate_term(
             term_id, reason=str(payload.get("reason") or "Deprecated via REST"),
             actor_id=actor.key_id, client_id=client(request, actor),
@@ -567,8 +743,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         term_id: str, request: Request, actor: Principal = Depends(require_manage_vocabulary)
     ):
         payload = body(request)
+        context = request_scope(request, payload.get("workspace"))
+        target_term_id = str(payload.get("target_term_id") or payload.get("target") or "")
+        if context.state != "unscoped":
+            context.assert_domain_visible(str(service.store.get_term(term_id)["domain"]))
+            context.assert_domain_visible(str(service.store.get_term(target_term_id)["domain"]))
         return service.store.merge_term(
-            term_id, str(payload.get("target_term_id") or payload.get("target") or ""),
+            term_id, target_term_id,
             reason=str(payload.get("reason") or "Merged via REST"),
             actor_id=actor.key_id, client_id=client(request, actor),
         )
@@ -580,14 +761,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         actor: Principal = Depends(require_manage_memory),
     ):
         payload = body(request)
-        _assert_memory_visible(request, memory_id)
+        _assert_memory_visible(request, memory_id, payload.get("workspace"))
         return service.store.update_memory(
             memory_id,
             value=payload.get("value"),
             detail=payload.get("detail"),
             reason=str(payload.get("reason") or "Administrative update"),
             actor_id=actor.key_id, client_id=client(request, actor),
-            status=payload.get("status"), confidence=payload.get("confidence"), tags=payload.get("tags"),
+            status=payload.get("status"), confidence=payload.get("confidence"),
+            importance=payload.get("importance"), tags=payload.get("tags"),
         )
 
     @app.post("/api/memories/{memory_id}/restore")
@@ -597,7 +779,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         actor: Principal = Depends(require_manage_memory),
     ):
         payload = body(request)
-        _assert_memory_visible(request, memory_id)
+        _assert_memory_visible(request, memory_id, payload.get("workspace"))
         version = int(payload.get("version", 0))
         return service.store.restore_version(memory_id, version, actor.key_id, client(request, actor))
 
@@ -608,13 +790,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         actor: Principal = Depends(require_manage_memory),
     ):
         payload = body(request)
-        _assert_memory_visible(request, memory_id)
-        if payload.get("domain"):
-            _write_domain(request, payload.get("domain"))
+        workspace = payload.get("workspace")
+        _assert_memory_visible(request, memory_id, workspace)
+        reclassify_domain = (
+            _write_domain(request, payload.get("domain"), workspace)
+            if payload.get("domain") else None
+        )
         return service.store.reclassify_memory(
             memory_id,
             entity=payload.get("entity"), category=payload.get("category"), key=payload.get("key"),
-            domain=payload.get("domain"), memory_type=payload.get("type"),
+            domain=reclassify_domain, memory_type=payload.get("type"),
             reason=str(payload.get("reason") or "Administrative reclassify"),
             actor_id=actor.key_id, client_id=client(request, actor),
             auto_register_terms=actor.has("manage_vocabulary"),
@@ -623,8 +808,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/api/memories/merge")
     def merge_memory(request: Request, actor: Principal = Depends(require_manage_memory)):
         payload = body(request)
-        _assert_memory_visible(request, str(payload.get("primary_id") or ""))
-        _assert_memory_visible(request, str(payload.get("duplicate_id") or ""))
+        workspace = payload.get("workspace")
+        _assert_memory_visible(request, str(payload.get("primary_id") or ""), workspace)
+        _assert_memory_visible(request, str(payload.get("duplicate_id") or ""), workspace)
         return service.merge(
             str(payload.get("primary_id") or ""), str(payload.get("duplicate_id") or ""),
             reason=str(payload.get("reason") or "Administrative merge"),
@@ -638,7 +824,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         actor: Principal = Depends(require_manage_memory),
     ):
         payload = body(request)
-        _assert_memory_visible(request, memory_id)
+        _assert_memory_visible(request, memory_id, payload.get("workspace"))
         return service.archive(
             memory_id, status=str(payload.get("status") or "ARCHIVED"),
             reason=str(payload.get("reason") or "Administrative archive"),
@@ -648,6 +834,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/api/conflicts")
     def create_conflict(request: Request, actor: Principal = Depends(require_write_candidate)):
         payload = body(request)
+        context = request_scope(request, payload.get("workspace"))
+        _assert_memory_visible(
+            request,
+            str(payload.get("memory_id") or ""),
+            payload.get("workspace"),
+        )
+        assert_sources_visible(
+            service.store,
+            context,
+            payload.get("proposed_sources") or [],
+        )
         return service.store.create_conflict(
             str(payload.get("memory_id") or ""), str(payload.get("proposed_value") or ""),
             str(payload.get("reason") or ""), dict(payload.get("proposed_detail") or {}),
@@ -657,10 +854,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/conflicts")
     def list_conflicts(
+        request: Request,
         status: str = "OPEN",
+        workspace: str | None = None,
         _actor: Principal = Depends(require_read),
     ):
-        return service.store.list_conflicts(status=status)
+        context = request_scope(request, workspace)
+        return service.store.list_conflicts(
+            status=status,
+            domains=context.visible,
+        )
 
     @app.post("/api/conflicts/{conflict_id}/resolve")
     def resolve_conflict(
@@ -669,6 +872,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         actor: Principal = Depends(require_manage_memory),
     ):
         payload = body(request)
+        conflict = service.store.get_conflict(conflict_id)
+        workspace = payload.get("workspace")
+        _assert_memory_visible(
+            request,
+            str(conflict["memory_id"]),
+            workspace,
+        )
+        assert_sources_visible(
+            service.store,
+            request_scope(request, workspace),
+            conflict.get("proposed_sources") or [],
+        )
         return service.store.resolve_conflict(
             conflict_id, resolution=str(payload.get("resolution") or ""), actor_id=actor.key_id,
             client_id=client(request, actor),
@@ -681,9 +896,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         hard: bool = False,
         purge_sources: bool = False,
         reason: str = "",
+        workspace: str | None = None,
         actor: Principal = Depends(require_manage_memory),
     ):
-        _assert_memory_visible(request, memory_id)
+        _assert_memory_visible(request, memory_id, workspace)
         return service.store.delete_memory(
             memory_id, hard=hard, purge_sources=purge_sources, reason=reason,
             actor_id=actor.key_id, client_id=client(request, actor),
@@ -698,6 +914,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         patch = payload.get("patch") or {}
         if not isinstance(patch, dict):
             raise ValidationError("patch must be an object.")
+        workspace = payload.get("workspace")
+        for memory_id in ids:
+            _assert_memory_visible(request, str(memory_id), workspace)
         return service.store.batch_update(
             [str(item) for item in ids], patch=patch,
             reason=str(payload.get("reason") or "Administrative batch update"),

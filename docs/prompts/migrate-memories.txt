@@ -1,6 +1,6 @@
 你要执行「P-Memory 个人长期记忆迁移」：只读取你自己的长期记忆并提交候选，不修改源码、不删除或覆盖已有记忆。
 
-1. 调用 memory_bootstrap，再调用 memory_get_instruction(doc_key="memory-migration")，完整阅读并严格执行其中规范。
+1. 调用 memory_bootstrap，检查 domain_scope：unbound 先调用 memory_bind_workspace 绑定当前工作区；unscoped 先提供绝对 workspace 或显式 domain。随后调用 memory_get_instruction(doc_key="memory-migration")，完整阅读并严格执行其中规范。
 2. 你的审计客户端名=`<CLIENT_ID>`；统一从 `D:\P-Memory\.secrets\client-keys.txt` 的 `shared-ai=` 行读取唯一 AI 共享 Key（绝不打印），通过 `X-Client-Id` / `PMEMORY_CLIENT_ID` 标识本客户端。没有 MCP 工具就用 REST GET /api/bootstrap 与 GET /api/instructions/memory-migration（接口见 D:\P-Memory\docs\API-MCP.md）。
-3. 每批 10～20 条，先输出清单表格给我确认，我说“写入”后再写入；禁止写入 API Key、密码、Token、Cookie、私钥、证件号、银行卡等敏感凭据。
-4. 缺词按规范调用 memory_propose_term；遇到冲突/待审不要绕过或重复硬写；每批报告 CREATED/DUPLICATE_MERGED/CONFLICT_CREATED 数量与新 memory_id，不输出整个记忆库或任何 Key。
+3. 每批 10～20 条，先输出清单表格（含目标 domain）给我确认，我说“写入”后再写入；禁止写入 API Key、密码、Token、Cookie、私钥、证件号、银行卡等敏感凭据。
+4. 绑定完成后再按规范调用 memory_propose_term 补齐 entity/key；更强同身份候选由服务端 AUTO_UPDATED/SUPERSEDE，更弱或不可比冲突及待审不要绕过或重复硬写；每批报告 CREATED/DUPLICATE_MERGED/AUTO_UPDATED/CONFLICT_CREATED 数量与新 memory_id，不输出整个记忆库或任何 Key。

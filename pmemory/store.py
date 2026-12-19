@@ -15,6 +15,7 @@ from pmemory.config import Settings
 from pmemory.errors import AppError, ConflictError, NotFoundError, ValidationError
 from pmemory.textindex import build_index_text, canonical_json, excerpt, normalize_tag, normalize_value
 from pmemory.timeutil import normalize_time, now_iso
+from pmemory.workspace_paths import normalize_workspace_path, workspace_is_within
 
 
 CATEGORIES = [
@@ -23,6 +24,7 @@ CATEGORIES = [
     "EVENTS", "CONVERSATION_SUMMARIES", "COMPLETED_TASKS", "PENDING_TASKS",
 ]
 MEMORY_TYPES = ["FACT", "PREFERENCE", "GOAL", "INFERENCE", "UNKNOWN"]
+MEMORY_TYPE_RANK = {"UNKNOWN": 0, "INFERENCE": 1, "GOAL": 2, "PREFERENCE": 3, "FACT": 3}
 STATUSES = ["ACTIVE", "SUPERSEDED", "EXPIRED", "ARCHIVED", "DELETED"]
 DEFAULT_DOMAIN = "general"
 DEFAULT_DOMAIN_NAME = "通用"
@@ -78,6 +80,12 @@ CREATE TABLE IF NOT EXISTS memories (
     status TEXT NOT NULL,
     confidence REAL NOT NULL DEFAULT 1.0,
     importance REAL NOT NULL DEFAULT 0.5,
+    importance_base REAL NOT NULL DEFAULT 0.5,
+    auto_delta REAL NOT NULL DEFAULT 0.0,
+    hit_count INTEGER NOT NULL DEFAULT 0,
+    reinforced_hits INTEGER NOT NULL DEFAULT 0,
+    last_used_at TEXT,
+    importance_updated_at TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     valid_from TEXT,
@@ -137,6 +145,7 @@ CREATE INDEX IF NOT EXISTS idx_versions_memory ON versions(memory_id, version DE
 
 CREATE TABLE IF NOT EXISTS sources (
     source_id TEXT PRIMARY KEY,
+    domain TEXT,
     kind TEXT NOT NULL,
     title TEXT NOT NULL DEFAULT '',
     client_id TEXT NOT NULL,
@@ -240,6 +249,21 @@ CREATE TABLE IF NOT EXISTS vocab_term_aliases (
 );
 
 CREATE INDEX IF NOT EXISTS idx_vocab_alias_term ON vocab_term_aliases(term_id);
+
+CREATE TABLE IF NOT EXISTS workspace_bindings (
+    workspace_key TEXT PRIMARY KEY,
+    workspace_path TEXT NOT NULL,
+    domain_id TEXT NOT NULL,
+    active INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    created_by TEXT NOT NULL,
+    updated_by TEXT NOT NULL,
+    FOREIGN KEY(domain_id) REFERENCES vocab_domains(domain_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_workspace_bindings_domain
+    ON workspace_bindings(domain_id, active);
 
 CREATE TABLE IF NOT EXISTS instruction_docs (
     doc_key TEXT PRIMARY KEY,
@@ -432,7 +456,48 @@ class MemoryStore:
         if "domain" not in columns:
             connection.execute("ALTER TABLE memories ADD COLUMN domain TEXT NOT NULL DEFAULT 'general'")
             connection.commit()
+        source_columns = {row["name"] for row in connection.execute("PRAGMA table_info(sources)").fetchall()}
+        if "domain" not in source_columns:
+            connection.execute("ALTER TABLE sources ADD COLUMN domain TEXT")
+            connection.commit()
+        connection.execute(
+            """UPDATE sources
+               SET domain = (
+                   SELECT CASE WHEN COUNT(DISTINCT m.domain) = 1 THEN MIN(m.domain) ELSE NULL END
+                   FROM memories m
+                   WHERE EXISTS (
+                       SELECT 1 FROM json_each(m.source_ids) j WHERE j.value = sources.source_id
+                   )
+               )
+               WHERE domain IS NULL"""
+        )
+        optional_columns = {
+            "importance_base": "REAL",
+            "auto_delta": "REAL NOT NULL DEFAULT 0.0",
+            "hit_count": "INTEGER NOT NULL DEFAULT 0",
+            "reinforced_hits": "INTEGER NOT NULL DEFAULT 0",
+            "last_used_at": "TEXT",
+            "importance_updated_at": "TEXT",
+        }
+        for name, definition in optional_columns.items():
+            if name not in columns:
+                connection.execute(f"ALTER TABLE memories ADD COLUMN {name} {definition}")
+        connection.execute(
+            "UPDATE memories SET importance_base = importance WHERE importance_base IS NULL"
+        )
+        connection.execute(
+            "UPDATE memories SET importance_updated_at = updated_at "
+            "WHERE importance_updated_at IS NULL"
+        )
         connection.execute("CREATE INDEX IF NOT EXISTS idx_memories_domain ON memories(domain)")
+        connection.execute("CREATE INDEX IF NOT EXISTS idx_sources_domain ON sources(domain)")
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_memories_importance "
+            "ON memories(status, importance DESC, updated_at DESC)"
+        )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_memories_used ON memories(last_used_at DESC)"
+        )
         connection.commit()
         self._ensure_meta_defaults(connection)
         self._seed_vocabulary()
@@ -440,8 +505,8 @@ class MemoryStore:
 
     def _ensure_meta_defaults(self, connection: sqlite3.Connection) -> None:
         defaults = {
-            "schema_version": "2",
-            "memory_protocol_version": "1.1",
+            "schema_version": "4",
+            "memory_protocol_version": "1.3",
             "system_name": "P-Memory",
             "initialized_at": now_iso(),
             "vocabulary_version": "1",
@@ -449,10 +514,11 @@ class MemoryStore:
         for key, value in defaults.items():
             connection.execute("INSERT OR IGNORE INTO meta(key, value) VALUES (?, ?)", (key, value))
         connection.execute(
-            "UPDATE meta SET value = '2' WHERE key = 'schema_version' AND value IN ('1', '')"
+            "UPDATE meta SET value = '4' WHERE key = 'schema_version' AND value IN ('1', '2', '3', '')"
         )
         connection.execute(
-            "UPDATE meta SET value = '1.1' WHERE key = 'memory_protocol_version' AND value IN ('1.0', '')"
+            "UPDATE meta SET value = '1.3' "
+            "WHERE key = 'memory_protocol_version' AND value IN ('1.0', '1.1', '1.2', '')"
         )
         connection.commit()
 
@@ -533,6 +599,9 @@ class MemoryStore:
         if row is None:
             raise NotFoundError("Vocabulary term not found.")
         return row
+
+    def get_term(self, term_id: str) -> dict:
+        return self._term_payload(self._term_row(term_id))
 
     def _alias_row(
         self, connection: sqlite3.Connection, domain: str, dimension: str, normalized: str
@@ -778,6 +847,235 @@ class MemoryStore:
                 "SELECT * FROM vocab_domains WHERE status = 'ACTIVE' ORDER BY domain_id"
             ).fetchall()
         return [self._domain_payload(row) for row in rows]
+
+    @staticmethod
+    def _workspace_binding_payload(row: sqlite3.Row) -> dict:
+        normalized_path = str(row["workspace_path"])
+        separator = "\\" if (
+            ":" in normalized_path[:3]
+            or normalized_path.startswith("\\\\")
+            or "\\" in normalized_path
+        ) else "/"
+        return {
+            "workspace_key": row["workspace_key"],
+            "workspace_path": normalized_path,
+            "separator": separator,
+            "domain": row["domain_id"],
+            "active": bool(row["active"]),
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+            "created_by": row["created_by"],
+            "updated_by": row["updated_by"],
+        }
+
+    def find_workspace_binding(self, workspace_key: str) -> dict | None:
+        rows = self.connection().execute(
+            "SELECT * FROM workspace_bindings WHERE active = 1"
+        ).fetchall()
+        matches: list[tuple[int, sqlite3.Row]] = []
+        for row in rows:
+            base = self._workspace_binding_payload(row)
+            if workspace_is_within(workspace_key, str(row["workspace_key"]), str(base["separator"])):
+                matches.append((len(str(row["workspace_key"])), row))
+        if not matches:
+            return None
+        matches.sort(key=lambda item: item[0], reverse=True)
+        return self._workspace_binding_payload(matches[0][1])
+
+    def list_workspace_bindings(self, *, include_inactive: bool = False) -> list[dict]:
+        where = "" if include_inactive else " WHERE active = 1"
+        rows = self.connection().execute(
+            f"SELECT * FROM workspace_bindings{where} ORDER BY workspace_key"
+        ).fetchall()
+        return [self._workspace_binding_payload(row) for row in rows]
+
+    def _workspace_binding_precondition(
+        self,
+        connection: sqlite3.Connection,
+        workspace_path: str,
+        domain: str,
+        *,
+        force: bool = False,
+    ) -> tuple[dict[str, str | bool], str, sqlite3.Row | None]:
+        try:
+            normalized = normalize_workspace_path(workspace_path)
+        except ValueError as exc:
+            raise ValidationError(
+                "workspace_path must be an absolute filesystem path.",
+                {"workspace_path": workspace_path},
+                code="WORKSPACE_INVALID",
+            ) from exc
+        domain_id = normalize_domain(domain)
+        if domain_id == DEFAULT_DOMAIN:
+            raise ValidationError(
+                "A workspace cannot be bound to general; general remains the shared cross-business domain.",
+                {"domain": domain_id},
+                code="WORKSPACE_GENERAL_FORBIDDEN",
+            )
+        workspace_key = str(normalized["key"])
+        current = connection.execute(
+            "SELECT * FROM workspace_bindings WHERE workspace_key = ?",
+            (workspace_key,),
+        ).fetchone()
+        if (
+            current is not None
+            and current["active"]
+            and current["domain_id"] != domain_id
+            and not force
+        ):
+            raise ConflictError(
+                f"Workspace is already bound to '{current['domain_id']}'. "
+                "Use force=true only for an intentional rebind.",
+                {
+                    "workspace_path": str(normalized["path"]),
+                    "existing_domain": current["domain_id"],
+                    "requested_domain": domain_id,
+                },
+                code="WORKSPACE_ALREADY_BOUND",
+            )
+        return normalized, domain_id, current
+
+    def validate_workspace_binding(
+        self,
+        workspace_path: str,
+        domain: str,
+        *,
+        force: bool = False,
+    ) -> dict:
+        normalized, domain_id, _current = self._workspace_binding_precondition(
+            self.connection(), workspace_path, domain, force=force
+        )
+        return {"workspace": normalized, "domain": domain_id}
+
+    def bind_workspace(
+        self,
+        workspace_path: str,
+        domain: str,
+        *,
+        actor_id: str,
+        client_id: str,
+        force: bool = False,
+        reason: str = "",
+    ) -> dict:
+        domain_row = self.connection().execute(
+            "SELECT * FROM vocab_domains WHERE domain_id = ? AND status = 'ACTIVE'",
+            (normalize_domain(domain),),
+        ).fetchone()
+        if domain_row is None:
+            domain_id = normalize_domain(domain)
+            raise ValidationError(
+                f"Vocabulary domain '{domain_id}' is not active.",
+                {"domain": domain_id, "suggested_tool": "create_domain"},
+                code="WORKSPACE_DOMAIN_REQUIRED",
+            )
+        timestamp = now_iso()
+        with self.transaction() as connection:
+            normalized, domain_id, current = self._workspace_binding_precondition(
+                connection, workspace_path, domain, force=force
+            )
+            workspace_key = str(normalized["key"])
+            previous_domain = str(current["domain_id"]) if current is not None else None
+            if current is None:
+                connection.execute(
+                    """INSERT INTO workspace_bindings
+                       (workspace_key, workspace_path, domain_id, active, created_at, updated_at,
+                        created_by, updated_by)
+                       VALUES (?, ?, ?, 1, ?, ?, ?, ?)""",
+                    (
+                        workspace_key, str(normalized["path"]), domain_id, timestamp, timestamp,
+                        actor_id, actor_id,
+                    ),
+                )
+                action = "workspace.bind"
+            else:
+                connection.execute(
+                    """UPDATE workspace_bindings
+                       SET workspace_path=?, domain_id=?, active=1, updated_at=?, updated_by=?
+                       WHERE workspace_key=?""",
+                    (str(normalized["path"]), domain_id, timestamp, actor_id, workspace_key),
+                )
+                action = "workspace.rebind" if previous_domain and previous_domain != domain_id else "workspace.bind"
+            self.audit(
+                actor_id=actor_id,
+                client_id=client_id,
+                action=action,
+                resource_type="workspace",
+                resource_id=workspace_key,
+                result="success",
+                status_code=201,
+                connection=connection,
+                detail={
+                    "workspace_path": str(normalized["path"]),
+                    "previous_domain": previous_domain,
+                    "domain": domain_id,
+                    "force": bool(force),
+                    "reason": reason,
+                },
+            )
+            saved = connection.execute(
+                "SELECT * FROM workspace_bindings WHERE workspace_key = ?",
+                (workspace_key,),
+            ).fetchone()
+        payload = self._workspace_binding_payload(saved)
+        payload["already_bound"] = bool(
+            current is not None and current["active"] and current["domain_id"] == domain_id
+        )
+        payload["previous_domain"] = previous_domain
+        return payload
+
+    def unbind_workspace(
+        self,
+        workspace_path: str,
+        *,
+        actor_id: str,
+        client_id: str,
+        reason: str,
+    ) -> dict:
+        try:
+            normalized = normalize_workspace_path(workspace_path)
+        except ValueError as exc:
+            raise ValidationError(
+                "workspace_path must be an absolute filesystem path.",
+                {"workspace_path": workspace_path},
+                code="WORKSPACE_INVALID",
+            ) from exc
+        workspace_key = str(normalized["key"])
+        timestamp = now_iso()
+        with self.transaction() as connection:
+            current = connection.execute(
+                "SELECT * FROM workspace_bindings WHERE workspace_key = ?",
+                (workspace_key,),
+            ).fetchone()
+            if current is None or not current["active"]:
+                raise NotFoundError(
+                    f"Active workspace binding not found for '{normalized['path']}'.",
+                    code="WORKSPACE_NOT_BOUND",
+                )
+            connection.execute(
+                "UPDATE workspace_bindings SET active=0, updated_at=?, updated_by=? WHERE workspace_key=?",
+                (timestamp, actor_id, workspace_key),
+            )
+            self.audit(
+                actor_id=actor_id,
+                client_id=client_id,
+                action="workspace.unbind",
+                resource_type="workspace",
+                resource_id=workspace_key,
+                result="success",
+                status_code=200,
+                connection=connection,
+                detail={
+                    "workspace_path": str(normalized["path"]),
+                    "previous_domain": current["domain_id"],
+                    "reason": reason,
+                },
+            )
+        return {
+            "workspace_key": workspace_key,
+            "workspace_path": str(normalized["path"]),
+            "domain": current["domain_id"],
+            "active": False,
+        }
 
     def _resolve_term_row(
         self,
@@ -1058,6 +1356,8 @@ class MemoryStore:
         dimension: str | None = None,
         status: str = "ACTIVE",
         category: str | None = None,
+        compact: bool = False,
+        max_bytes: int | None = None,
     ) -> dict:
         clauses: list[str] = []
         params: list[Any] = []
@@ -1085,8 +1385,15 @@ class MemoryStore:
             clauses.append("category = ?")
             params.append(str(category).strip().upper())
         where = " WHERE " + " AND ".join(clauses) if clauses else ""
+        if compact:
+            order = (
+                "CASE WHEN dimension = 'entity' AND lower(canonical_name) IN ('user', 'task') THEN 0 "
+                "WHEN dimension = 'entity' THEN 1 WHEN dimension = 'key' THEN 2 ELSE 3 END"
+            )
+        else:
+            order = "domain_id, dimension, category, canonical_name"
         rows = self.connection().execute(
-            f"SELECT * FROM vocab_terms{where} ORDER BY domain_id, dimension, category, canonical_name",
+            f"SELECT * FROM vocab_terms{where} ORDER BY {order}",
             params,
         ).fetchall()
         connection = self.connection()
@@ -1104,6 +1411,59 @@ class MemoryStore:
         domains_payload = self.list_domains(include_pending=status_value in {"PENDING", "ALL"})
         if domain_filter:
             domains_payload = [item for item in domains_payload if item["domain"] in domain_filter]
+        if compact:
+            terms: list[dict] = []
+            used_bytes = 0
+            for row in rows:
+                item: dict[str, Any] = {
+                    "domain": row["domain_id"],
+                    "dimension": row["dimension"],
+                    "canonical_name": row["canonical_name"],
+                }
+                if row["dimension"] == "key":
+                    item["category"] = row["category"]
+                aliases = _loads(row["aliases"], [])
+                if aliases:
+                    item["aliases"] = aliases
+                if row["value_format"] != "text":
+                    item["value_format"] = row["value_format"]
+                    enum_values = _loads(row["enum_values"], [])
+                    if enum_values:
+                        item["enum_values"] = enum_values
+                item_bytes = len(_json(item).encode("utf-8"))
+                if max_bytes is not None and terms and used_bytes + item_bytes > max_bytes:
+                    break
+                terms.append(item)
+                used_bytes += item_bytes
+            terms_truncated = len(terms) < len(rows)
+            compact_domains = [
+                {
+                    "domain": item["domain"],
+                    "name": item["name"],
+                    "description": item["description"],
+                    "status": item["status"],
+                }
+                for item in domains_payload
+            ]
+            return {
+                "version": self.vocab_version(),
+                "default_domain": DEFAULT_DOMAIN,
+                "value_formats": list(VALUE_FORMATS),
+                "dimensions": list(DIMENSIONS),
+                "domains": compact_domains,
+                "terms": terms,
+                "terms_count": len(rows),
+                "terms_returned": len(terms),
+                "terms_truncated": terms_truncated,
+                "terms_bytes": used_bytes,
+                "counts": counts,
+                "details_omitted": True,
+                "guidance": (
+                    "Bootstrap carries a bounded selection of canonical names. If a term is absent or "
+                    "its definition/examples are needed, call memory_list_vocabulary with domain, "
+                    "dimension and category filters; the full endpoint is GET /api/vocabulary."
+                ),
+            }
         return {
             "version": self.vocab_version(),
             "default_domain": DEFAULT_DOMAIN,
@@ -1766,6 +2126,7 @@ class MemoryStore:
         content: str,
         client_id: str,
         actor_id: str,
+        domain: str | None = DEFAULT_DOMAIN,
         metadata: dict | None = None,
         captured_at: str | None = None,
         redacted: bool = True,
@@ -1776,11 +2137,13 @@ class MemoryStore:
             raise ValidationError("Unsupported source kind.")
         if not content.strip():
             raise ValidationError("Source content must not be empty.")
+        domain_id = normalize_domain(domain) if domain is not None else None
         source_id = new_id("src_")
         captured = normalize_time(captured_at, "captured_at") if captured_at else now_iso()
         digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
         record = {
             "source_id": source_id,
+            "domain": domain_id,
             "kind": kind,
             "title": title.strip() or "Untitled source",
             "client_id": client_id,
@@ -1793,10 +2156,11 @@ class MemoryStore:
         with self.transaction() as connection:
             connection.execute(
                 """INSERT INTO sources
-                   (source_id, kind, title, content, client_id, actor_id, captured_at, redacted, content_sha256, metadata)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   (source_id, domain, kind, title, content, client_id, actor_id, captured_at, redacted,
+                    content_sha256, metadata)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
-                    source_id, kind, record["title"], content, client_id, actor_id, captured,
+                    source_id, domain_id, kind, record["title"], content, client_id, actor_id, captured,
                     int(redacted), digest, _json(metadata or {}),
                 ),
             )
@@ -1811,25 +2175,68 @@ class MemoryStore:
         if row is None:
             raise NotFoundError("Source not found.")
         return {
-            "source_id": row["source_id"], "kind": row["kind"], "title": row["title"],
+            "source_id": row["source_id"], "domain": row["domain"], "kind": row["kind"],
+            "title": row["title"],
             "content": row["content"], "client_id": row["client_id"], "actor_id": row["actor_id"],
             "captured_at": row["captured_at"], "redacted": bool(row["redacted"]),
             "content_sha256": row["content_sha256"], "metadata": _loads(row["metadata"], {}),
         }
 
-    def list_sources(self, limit: int = 100) -> list[dict]:
-        rows = self.connection().execute(
-            """SELECT source_id, kind, title, client_id, captured_at, content_sha256, redacted
-               FROM sources ORDER BY captured_at DESC LIMIT ?""",
-            (limit,),
-        ).fetchall()
+    def list_sources(self, limit: int = 100, domains: list[str] | None = None) -> list[dict]:
+        normalized = _normalize_domains(domains)
+        if normalized:
+            placeholders = ", ".join("?" for _ in normalized)
+            rows = self.connection().execute(
+                f"""SELECT s.source_id, s.domain, s.kind, s.title, s.client_id, s.captured_at,
+                           s.content_sha256, s.redacted
+                    FROM sources s
+                    WHERE s.domain IN ({placeholders})
+                       OR (
+                           s.domain IS NULL AND EXISTS (
+                               SELECT 1 FROM memories m
+                               WHERE m.domain IN ({placeholders})
+                                 AND EXISTS (
+                                     SELECT 1 FROM json_each(m.source_ids) j
+                                     WHERE j.value = s.source_id
+                                 )
+                           )
+                       )
+                    ORDER BY s.captured_at DESC LIMIT ?""",
+                (*normalized, *normalized, limit),
+            ).fetchall()
+        else:
+            rows = self.connection().execute(
+                """SELECT source_id, domain, kind, title, client_id, captured_at,
+                          content_sha256, redacted
+                   FROM sources ORDER BY captured_at DESC LIMIT ?""",
+                (limit,),
+            ).fetchall()
         return [
             {
-                "source_id": row["source_id"], "kind": row["kind"], "title": row["title"],
+                "source_id": row["source_id"], "domain": row["domain"], "kind": row["kind"],
+                "title": row["title"],
                 "client_id": row["client_id"], "captured_at": row["captured_at"],
                 "content_sha256": row["content_sha256"], "redacted": bool(row["redacted"]),
             }
             for row in rows
+        ]
+
+    def source_visibility_domains(self, source_id: str) -> list[str] | None:
+        row = self.connection().execute(
+            "SELECT domain FROM sources WHERE source_id = ?", (source_id,)
+        ).fetchone()
+        if row is None:
+            return None
+        if row["domain"]:
+            return [str(row["domain"])]
+        return [
+            str(item["domain"])
+            for item in self.connection().execute(
+                """SELECT DISTINCT domain FROM memories
+                   WHERE EXISTS (SELECT 1 FROM json_each(memories.source_ids) j WHERE j.value = ?)
+                   ORDER BY domain""",
+                (source_id,),
+            ).fetchall()
         ]
 
     def _memory_payload(self, row: sqlite3.Row, *, detail: bool = False) -> dict:
@@ -1845,6 +2252,14 @@ class MemoryStore:
             "status": row["status"],
             "confidence": row["confidence"],
             "importance": row["importance"],
+            "importance_base": row["importance_base"] if row["importance_base"] is not None else row["importance"],
+            "auto_delta": row["auto_delta"] if "auto_delta" in columns else 0.0,
+            "hit_count": row["hit_count"] if "hit_count" in columns else 0,
+            "reinforced_hits": row["reinforced_hits"] if "reinforced_hits" in columns else 0,
+            "last_used_at": row["last_used_at"] if "last_used_at" in columns else None,
+            "importance_updated_at": (
+                row["importance_updated_at"] if "importance_updated_at" in columns else row["updated_at"]
+            ),
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
             "valid_from": row["valid_from"],
@@ -1975,6 +2390,7 @@ class MemoryStore:
             "memory_id": memory_id, "domain": domain_id, "entity": entity.strip(), "category": category, "key": key.strip(),
             "value": value.strip(), "type": memory_type, "status": status, "confidence": confidence,
             "importance": importance, "created_at": timestamp, "updated_at": timestamp,
+            "importance_base": importance, "auto_delta": 0.0, "importance_updated_at": timestamp,
             "valid_from": valid_from_norm, "valid_until": valid_until_norm, "source_ids": source_ids,
             "tags": tags, "detail": detail, "version": 1,
         }
@@ -1984,12 +2400,14 @@ class MemoryStore:
             connection.execute(
                 """INSERT INTO memories
                    (memory_id, domain, entity, category, key, value, value_norm, type, status, confidence,
-                    importance, created_at, updated_at, valid_from, valid_until, source_ids, detail_ref,
+                    importance, importance_base, auto_delta, importance_updated_at,
+                    created_at, updated_at, valid_from, valid_until, source_ids, detail_ref,
                     tags, version, checksum, compact_text, detail_json, search_text)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     memory_id, domain_id, snapshot["entity"], category, key.strip(), value.strip(),
                     normalize_value(value), memory_type, status, confidence, importance,
+                    importance, 0.0, timestamp,
                     timestamp, timestamp, valid_from_norm, valid_until_norm, _json(source_ids), None,
                     _json(tags), 1, checksum, compact, _json(detail), search_text,
                 ),
@@ -2033,6 +2451,7 @@ class MemoryStore:
         client_id: str,
         status: str | None = None,
         confidence: float | None = None,
+        importance: float | None = None,
         tags: list[str] | None = None,
         source_ids: list[str] | None = None,
         event: str = "UPDATE",
@@ -2043,6 +2462,8 @@ class MemoryStore:
             raise ValidationError("Unsupported status.")
         if confidence is not None and not 0 <= confidence <= 1:
             raise ValidationError("confidence must be between 0 and 1.")
+        if importance is not None and not 0 <= importance <= 1:
+            raise ValidationError("importance must be between 0 and 1.")
         cleaned_tags = None
         if tags is not None:
             cleaned_tags = list(dict.fromkeys(
@@ -2064,13 +2485,25 @@ class MemoryStore:
             for source_id in cleaned_sources:
                 if self.connection().execute("SELECT 1 FROM sources WHERE source_id = ?", (source_id,)).fetchone() is None:
                     raise ValidationError(f"Unknown source_id: {source_id}")
+        if importance is not None:
+            importance_base = float(importance)
+            auto_delta = 0.0
+            effective_importance = float(importance)
+            importance_updated_at = now_iso()
+        else:
+            importance_base = float(current.get("importance_base", current["importance"]))
+            auto_delta = float(current.get("auto_delta", 0.0))
+            effective_importance = float(current["importance"])
+            importance_updated_at = current.get("importance_updated_at") or now_iso()
         snapshot = {
             "memory_id": current["memory_id"], "domain": current_domain,
             "entity": current["entity"], "category": current["category"],
             "key": current["key"], "value": (value if value is not None else current["value"]).strip(),
             "type": current["type"], "status": status or current["status"],
             "confidence": confidence if confidence is not None else current["confidence"],
-            "importance": current["importance"], "created_at": current["created_at"],
+            "importance": effective_importance, "importance_base": importance_base,
+            "auto_delta": auto_delta, "importance_updated_at": importance_updated_at,
+            "created_at": current["created_at"],
             "updated_at": now_iso(), "valid_from": current["valid_from"], "valid_until": current["valid_until"],
             "source_ids": cleaned_sources if cleaned_sources is not None else current["source_ids"],
             "tags": cleaned_tags if cleaned_tags is not None else current["tags"],
@@ -2085,12 +2518,14 @@ class MemoryStore:
         with self.transaction() as connection:
             cursor = connection.execute(
                 """UPDATE memories SET value=?, value_norm=?, status=?, confidence=?, source_ids=?, tags=?, version=?,
+                   importance=?, importance_base=?, auto_delta=?, importance_updated_at=?,
                    checksum=?, updated_at=?, compact_text=?, detail_json=?, search_text=?
                    WHERE memory_id=? AND version=?""",
                 (
                     snapshot["value"], normalize_value(snapshot["value"]), snapshot["status"],
                     snapshot["confidence"], _json(snapshot["source_ids"]), _json(snapshot["tags"]),
-                    snapshot["version"], checksum,
+                    snapshot["version"], effective_importance, importance_base, auto_delta,
+                    importance_updated_at, checksum,
                     snapshot["updated_at"], compact, _json(snapshot["detail"]), search_text,
                     memory_id, current["version"],
                 ),
@@ -2122,6 +2557,8 @@ class MemoryStore:
         actor_id: str,
         client_id: str,
         auto_register_terms: bool = True,
+        importance: float | None = None,
+        supersedes: str | None = None,
     ) -> dict:
         domain_id = normalize_domain(domain)
         if category not in CATEGORIES:
@@ -2132,6 +2569,8 @@ class MemoryStore:
             raise ValidationError("entity, key and value are required.")
         if not 0 <= confidence <= 1:
             raise ValidationError("confidence must be between 0 and 1.")
+        if importance is not None and not 0 <= importance <= 1:
+            raise ValidationError("importance must be between 0 and 1.")
         entity_row, key_row, canonical_tags = self._ensure_terms_for_write(
             domain_id, entity.strip(), category, key.strip(),
             [str(item) for item in tags if str(item).strip()],
@@ -2162,12 +2601,13 @@ class MemoryStore:
         snapshot = {
             "domain": domain_id, "entity": entity, "category": category, "key": key, "value": value,
             "memory_type": memory_type, "detail": detail, "source_ids": source_ids,
-            "tags": tags, "confidence": confidence, "reason": reason,
+            "tags": tags, "confidence": confidence, "importance": importance, "reason": reason,
         }
         source_content = canonical_json(snapshot)
         source = self.create_source(
             kind="message", title=f"Candidate: {key}", content=source_content,
-            client_id=client_id, actor_id=actor_id, metadata={"candidate": True},
+            client_id=client_id, actor_id=actor_id, domain=domain_id,
+            metadata={"candidate": True},
         )
         source_ids = list(dict.fromkeys([*source_ids, source["source_id"]]))
         existing_rows = self.connection().execute(
@@ -2234,7 +2674,7 @@ class MemoryStore:
             created = self.add_memory(
                 domain=domain_id, entity=entity, category=category, key=key, value=value,
                 memory_type=memory_type, status="ACTIVE", confidence=confidence,
-                importance=min(0.7, confidence), detail=detail, source_ids=source_ids,
+                importance=min(0.45, confidence), detail=detail, source_ids=source_ids,
                 tags=tags, valid_from=None, valid_until=None,
                 actor_id=actor_id, client_id=client_id,
             )
@@ -2252,13 +2692,54 @@ class MemoryStore:
             updated = self.update_memory(
                 existing["memory_id"], value=existing["value"], detail=merged_detail,
                 reason=f"Duplicate candidate merged: {reason}", actor_id=actor_id, client_id=client_id,
-                tags=merged_tags, source_ids=merged_sources, event="MERGE_SOURCE",
+                importance=importance, tags=merged_tags, source_ids=merged_sources, event="MERGE_SOURCE",
             )
             updated["candidate_status"] = "DUPLICATE_MERGED"
             updated["merged_source_id"] = source["source_id"]
             return updated
+        explicit_supersede = False
+        if supersedes:
+            target_id = str(supersedes)
+            if not any(row["memory_id"] == target_id for row in existing_rows):
+                raise ValidationError(
+                    "supersedes must reference the ACTIVE memory with the same domain, entity, category and key."
+                )
+            explicit_supersede = True
         if existing_rows:
             target = self._memory_payload(existing_rows[0], detail=False)
+            stronger = (
+                MEMORY_TYPE_RANK[memory_type] > MEMORY_TYPE_RANK[target["type"]]
+                or (
+                    MEMORY_TYPE_RANK[memory_type] == MEMORY_TYPE_RANK[target["type"]]
+                    and confidence >= float(target["confidence"])
+                )
+            )
+            if explicit_supersede or stronger:
+                existing = self._memory_payload(existing_rows[0], detail=True)
+                merged_detail = {
+                    **dict(existing.get("detail") or {}),
+                    **dict(detail or {}),
+                    "superseded_version": existing["version"],
+                }
+                updated = self.update_memory(
+                    existing["memory_id"],
+                    value=value.strip(),
+                    detail=merged_detail,
+                    reason=f"Auto-superseded by stronger candidate: {reason}"
+                    if not explicit_supersede else f"Explicit supersede: {reason}",
+                    actor_id=actor_id,
+                    client_id=client_id,
+                    confidence=confidence,
+                    importance=importance,
+                    tags=list(dict.fromkeys([*existing["tags"], *tags])),
+                    source_ids=list(dict.fromkeys([*existing["source_ids"], *source_ids])),
+                    event="SUPERSEDE",
+                )
+                updated["candidate_status"] = "AUTO_UPDATED"
+                updated["merged_source_id"] = source["source_id"]
+                updated["previous_version"] = existing["version"]
+                updated["previous_value"] = existing["value"]
+                return updated
             conflict = self.create_conflict(
                 target["memory_id"], value, reason or "Candidate differs from active memory",
                 dict(detail or {}), source_ids, actor_id=actor_id, client_id=client_id,
@@ -2272,7 +2753,9 @@ class MemoryStore:
             }
         created = self.add_memory(
             domain=domain_id, entity=entity, category=category, key=key, value=value, memory_type=memory_type,
-            status="ACTIVE", confidence=confidence, importance=min(0.7, confidence), detail=detail,
+            status="ACTIVE", confidence=confidence,
+            importance=(float(importance) if importance is not None else min(0.7, confidence)),
+            detail=detail,
             source_ids=source_ids, tags=tags, valid_from=None, valid_until=None,
             actor_id=actor_id, client_id=client_id,
         )
@@ -2313,6 +2796,7 @@ class MemoryStore:
             client_id=client_id,
             status=snapshot.get("status"),
             confidence=snapshot.get("confidence"),
+            importance=snapshot.get("importance_base", snapshot.get("importance")),
             tags=snapshot.get("tags"),
             source_ids=snapshot.get("source_ids"),
             event="RESTORE",
@@ -2360,6 +2844,9 @@ class MemoryStore:
             "status": current["status"],
             "confidence": current["confidence"],
             "importance": current["importance"],
+            "importance_base": current.get("importance_base", current["importance"]),
+            "auto_delta": current.get("auto_delta", 0.0),
+            "importance_updated_at": current.get("importance_updated_at", current["updated_at"]),
             "created_at": current["created_at"],
             "updated_at": now_iso(),
             "valid_from": current["valid_from"],
@@ -2390,6 +2877,7 @@ class MemoryStore:
             )
             if cursor.rowcount != 1:
                 raise ConflictError("Memory was changed concurrently. Retry with fresh data.")
+            self._refresh_source_domains(connection, snapshot["source_ids"])
             self._insert_version(connection, snapshot, "RECLASSIFY", reason, actor_id, client_id)
             self.audit(
                 actor_id=actor_id, client_id=client_id, action="memory.reclassify",
@@ -2406,6 +2894,25 @@ class MemoryStore:
                 connection=connection,
             )
         return self.get_memory(memory_id)
+
+    def _refresh_source_domains(
+        self,
+        connection: sqlite3.Connection,
+        source_ids: list[str],
+    ) -> None:
+        for source_id in list(dict.fromkeys(source_ids)):
+            connection.execute(
+                """UPDATE sources
+                   SET domain = (
+                       SELECT CASE WHEN COUNT(DISTINCT m.domain) = 1 THEN MIN(m.domain) ELSE NULL END
+                       FROM memories m
+                       WHERE EXISTS (
+                           SELECT 1 FROM json_each(m.source_ids) j WHERE j.value = ?
+                       )
+                   )
+                   WHERE source_id = ?""",
+                (source_id, source_id),
+            )
 
     def delete_memory(
         self,
@@ -2479,7 +2986,7 @@ class MemoryStore:
             raise ValidationError("memory_ids must not be empty.")
         if len(memory_ids) > 200:
             raise ValidationError("A batch may contain at most 200 memories.")
-        allowed = {"value", "detail", "status", "confidence", "tags"}
+        allowed = {"value", "detail", "status", "confidence", "importance", "tags"}
         unknown = set(patch) - allowed
         if unknown:
             raise ValidationError(f"Unsupported batch patch field(s): {', '.join(sorted(unknown))}")
@@ -2499,6 +3006,7 @@ class MemoryStore:
                         client_id=client_id,
                         status=patch.get("status"),
                         confidence=patch.get("confidence"),
+                        importance=patch.get("importance"),
                         tags=patch.get("tags"),
                         event="BATCH_UPDATE",
                     )
@@ -2598,11 +3106,27 @@ class MemoryStore:
             result["applied_memory"] = applied
         return result
 
-    def list_conflicts(self, status: str = "OPEN", limit: int = 100) -> list[dict]:
-        rows = self.connection().execute(
-            "SELECT conflict_id FROM conflicts WHERE status = ? ORDER BY created_at DESC LIMIT ?",
-            (status, limit),
-        ).fetchall()
+    def list_conflicts(
+        self,
+        status: str = "OPEN",
+        limit: int = 100,
+        domains: list[str] | None = None,
+    ) -> list[dict]:
+        normalized = _normalize_domains(domains)
+        if normalized:
+            placeholders = ", ".join("?" for _ in normalized)
+            rows = self.connection().execute(
+                f"""SELECT c.conflict_id
+                    FROM conflicts c JOIN memories m ON m.memory_id = c.memory_id
+                    WHERE c.status = ? AND m.domain IN ({placeholders})
+                    ORDER BY c.created_at DESC LIMIT ?""",
+                (status, *normalized, limit),
+            ).fetchall()
+        else:
+            rows = self.connection().execute(
+                "SELECT conflict_id FROM conflicts WHERE status = ? ORDER BY created_at DESC LIMIT ?",
+                (status, limit),
+            ).fetchall()
         return [self.get_conflict(row["conflict_id"]) for row in rows]
 
     def register_client(self, client_id: str, client_version: str, capabilities: list[str]) -> dict:
@@ -2716,7 +3240,13 @@ class MemoryStore:
             ).fetchone()
         return int(row[0])
 
-    def compact_index(self, *, limit: int = 500, domains: list[str] | None = None) -> list[dict]:
+    def compact_index(
+        self,
+        *,
+        limit: int = 500,
+        domains: list[str] | None = None,
+        max_bytes: int | None = None,
+    ) -> list[dict]:
         domain_filter = _normalize_domains(domains)
         params: list[Any] = []
         where = "WHERE status = 'ACTIVE'"
@@ -2725,23 +3255,34 @@ class MemoryStore:
             where += f" AND domain IN ({placeholders})"
             params.extend(domain_filter)
         rows = self.connection().execute(
-            f"""SELECT memory_id, domain, entity, category, key, type, status, confidence, importance,
+            f"""SELECT memory_id, domain, entity, category, key, value, type, status, confidence, importance,
                       compact_text, updated_at, version, tags
                FROM memories {where}
                ORDER BY importance DESC, updated_at DESC LIMIT ?""",
             (*params, limit),
         ).fetchall()
-        return [
-            {
-                "memory_id": row["memory_id"], "domain": row["domain"],
-                "entity": row["entity"], "category": row["category"],
-                "key": row["key"], "type": row["type"], "status": row["status"],
-                "confidence": row["confidence"], "importance": row["importance"],
-                "compact_text": row["compact_text"], "updated_at": row["updated_at"],
-                "version": row["version"], "tags": _loads(row["tags"], []),
+        result: list[dict] = []
+        used_bytes = 0
+        for row in rows:
+            item = {
+                "memory_id": row["memory_id"],
+                "domain": row["domain"],
+                "category": row["category"],
+                "key": row["key"],
+                "type": row["type"],
+                "importance": row["importance"],
+                "compact_text": (
+                    f"[{row['category']}/{row['type']}] {row['key']}: "
+                    f"{excerpt(row['value'], 64)}"
+                ),
+                "updated_at": row["updated_at"],
             }
-            for row in rows
-        ]
+            item_bytes = len(_json(item).encode("utf-8"))
+            if max_bytes is not None and result and used_bytes + item_bytes > max_bytes:
+                break
+            result.append(item)
+            used_bytes += item_bytes
+        return result
 
     def search_memories(
         self,
@@ -2758,6 +3299,7 @@ class MemoryStore:
         valid_until: str | None = None,
         limit: int = 20,
         detail: bool = False,
+        record_usage: bool = False,
     ) -> dict:
         query = query.strip()
         if not query:
@@ -2825,12 +3367,139 @@ class MemoryStore:
             item["score"] = round(score, 6)
             item["match_strategy"] = strategy
             results.append(item)
+        if record_usage and results:
+            self.record_usage([item["memory_id"] for item in results])
         return {
             "query": query,
             "strategy": strategy,
             "units": [{"kind": kind, "term": term} for kind, term in units],
             "count": len(results),
             "results": results,
+        }
+
+    def record_usage(self, memory_ids: list[str]) -> int:
+        ids = list(dict.fromkeys(str(item) for item in memory_ids if str(item).strip()))
+        if not ids:
+            return 0
+        placeholders = ", ".join("?" for _ in ids)
+        timestamp = now_iso()
+        with self.transaction() as connection:
+            cursor = connection.execute(
+                f"""UPDATE memories
+                    SET hit_count = hit_count + 1,
+                        reinforced_hits = reinforced_hits + 1,
+                        last_used_at = ?
+                    WHERE memory_id IN ({placeholders}) AND status = 'ACTIVE'""",
+                (timestamp, *ids),
+            )
+            return int(cursor.rowcount)
+
+    def evolve_importance(
+        self,
+        *,
+        dry_run: bool = True,
+        domains: Iterable[str] | None = None,
+        actor_id: str = "system",
+        client_id: str = "maintenance",
+    ) -> dict:
+        from datetime import timedelta
+
+        from pmemory.timeutil import parse_time
+
+        now = parse_time(now_iso())
+        where = "status = 'ACTIVE'"
+        params: list[Any] = []
+        normalized_domains = _normalize_domains(domains)
+        if normalized_domains:
+            placeholders = ", ".join("?" for _ in normalized_domains)
+            where += f" AND domain IN ({placeholders})"
+            params.extend(normalized_domains)
+        rows = self.connection().execute(
+            f"""SELECT memory_id, domain, key, importance, importance_base, auto_delta,
+                      reinforced_hits, last_used_at, importance_updated_at, updated_at
+               FROM memories WHERE {where}""",
+            tuple(params),
+        ).fetchall()
+        adjustments: list[dict] = []
+        reinforced_count = 0
+        decayed_count = 0
+        with self.transaction() as connection:
+            for row in rows:
+                base = float(row["importance_base"] if row["importance_base"] is not None else row["importance"])
+                old_delta = float(row["auto_delta"] or 0.0)
+                delta = old_delta
+                reinforced = int(row["reinforced_hits"] or 0)
+                last_used = parse_time(row["last_used_at"]) if row["last_used_at"] else None
+                importance_updated = parse_time(
+                    row["importance_updated_at"] or row["updated_at"]
+                )
+                changed = False
+                reason_parts: list[str] = []
+                if reinforced > 0:
+                    delta = min(0.15, delta + min(0.10, reinforced * 0.02))
+                    reinforced_count += 1
+                    reason_parts.append("reinforced")
+                    changed = True
+                    importance_updated = now
+                else:
+                    activity = last_used or parse_time(row["updated_at"])
+                    if now - activity >= timedelta(days=30) and now - importance_updated >= timedelta(days=7):
+                        steps = min(4, max(1, int((now - importance_updated).days / 7)))
+                        delta = max(-0.12, delta - steps * 0.005)
+                        decayed_count += 1
+                        reason_parts.append("decayed")
+                        changed = True
+                        importance_updated = now
+                effective = round(max(0.0, min(1.0, base + delta)), 6)
+                if not changed and effective == float(row["importance"]):
+                    continue
+                adjustment = {
+                    "memory_id": row["memory_id"],
+                    "domain": row["domain"],
+                    "key": row["key"],
+                    "before": row["importance"],
+                    "after": effective,
+                    "base": base,
+                    "auto_delta": round(delta, 6),
+                    "reasons": reason_parts or ["recomputed"],
+                }
+                adjustments.append(adjustment)
+                if not dry_run:
+                    connection.execute(
+                        """UPDATE memories
+                           SET importance = ?, auto_delta = ?, reinforced_hits = 0,
+                               importance_updated_at = ?
+                           WHERE memory_id = ?""",
+                        (
+                            effective,
+                            adjustment["auto_delta"],
+                            importance_updated.isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+                            row["memory_id"],
+                        ),
+                    )
+            if not dry_run and adjustments:
+                self.audit(
+                    actor_id=actor_id,
+                    client_id=client_id,
+                    action="memory.evolve_importance",
+                    resource_type="maintenance",
+                    resource_id="importance",
+                    result="success",
+                    status_code=200,
+                    detail={
+                        "adjusted": len(adjustments),
+                        "reinforced": reinforced_count,
+                        "decayed": decayed_count,
+                    },
+                    connection=connection,
+                )
+        return {
+            "dry_run": dry_run,
+            "scanned": len(rows),
+            "adjusted_count": len(adjustments),
+            "reinforced_count": reinforced_count,
+            "decayed_count": decayed_count,
+            "adjustments": adjustments[:50],
         }
 
     def stats(self) -> dict:

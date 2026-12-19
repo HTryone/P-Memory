@@ -2,7 +2,7 @@
 
 本机独立运行、可审计、跨 AI 客户端共享的个人长期记忆服务。SQLite + FTS5 中文/英文检索，FastAPI REST 与 MCP（HTTP + stdio），不依赖 Docker、WSL 或本地大模型。
 
-- 当前版本：`0.2.3`（协议 `1.1`，schema `2`）
+- 当前版本：`0.4.0`（协议 `1.3`，schema `4`）
 - 服务地址：`http://127.0.0.1:8787/`（默认仅本机监听）
 - 健康检查：`GET /healthz`（无需 Key，不返回记忆数据）
 - 生产目录：`D:\P-Memory`；本仓库为开发与测试目录 `D:\perca\pmemory`
@@ -13,7 +13,8 @@
 **记忆库是唯一事实源，不再维护重复文档。**
 
 - 运行规范（全局记忆规则、客户端接入、词表、迁移、纠错）存放在 SQLite 的 `instruction_docs` 表，版本可追溯，由 `memory_bootstrap` 自动下发。
-- `memory_bootstrap` / `GET /api/bootstrap` 默认返回 `compact_index`（ACTIVE 记忆精简索引，默认 100 条）、`global_instructions`、`permissions`、`vocabulary`、`instruction_docs`、`onboarding`、`tools`、`read_rules`。
+- `memory_bootstrap` / `GET /api/bootstrap` 返回有字节硬预算的 `domain_scope`、`compact_index`、紧凑 `vocabulary` 清单、`context_budget`、`global_instructions`、`permissions`、`instruction_docs`、`onboarding`、`tools`、`read_rules`；完整词表定义/示例与更深记忆按需读取，默认工作上下文不随记忆数线性膨胀。
+- 服务默认每 6 小时后台执行自我维护：知识类目高置信重复合并、外部命中驱动的有界 `importance` 进化、审计与最近报告；支持 `memory_maintenance`、REST `/api/maintenance/*` 与 CLI `pmemory maintenance`。
 - 客户端全局规则文件的托管块由 `scripts/install-client-instructions.py` 从记忆库拉取并写入实际全局内容（`global-memory` 正文），开局加载就能看到全局规则，不会盲目开局；说一次“接入 P-Memory”后即成为永久默认，每个新会话自动 `memory_bootstrap`、自更新、检索和收尾，无需再次提醒。
 - 任务完成、部署、批次/里程碑或最终回复前，AI 必须用 `task_closeout_log` 追加收尾日志；这是系统运行规范，不是用户偏好。多个条目写入同一条域内日志并保留版本，不产生同 key 冲突，也不再写本地任务/部署/进度日志文件或重复 Markdown。
 - 仓库只保留开发、部署、备份与审计文档；客户端规范不再写成长 Markdown 重复维护。
@@ -40,7 +41,7 @@ python -m pmemory.cli key revoke --key-id key_xxxxxxxxxxxxxxxx
 python -m pmemory.cli key rotate --key-id key_xxxxxxxxxxxxxxxx
 ```
 
-权限：`read`；`write_candidate`（隐含 `read + propose_term`）；`propose_term`；`manage_memory`；`manage_vocabulary`（自动生效词条/建业务域/审核）；`admin`（全部 + Key、指令文档、备份、索引）。受信任本机 AI 客户端共用唯一的 `shared-ai` **admin Key**，各自通过 `client_id` 保留审计身份；只有分享给外部人员或设备时才单独签发 `read` 等低权限 Key，管理台 Key 单独保留。
+权限：`read`；`write_candidate`（隐含 `read + propose_term`）；`propose_term`；`manage_memory`；`manage_vocabulary`（自动生效词条、绑定工作区/创建业务域、审核）；`admin`（全部 + Key、指令文档、备份、索引）。受信任本机 AI 客户端共用唯一的 `shared-ai` **admin Key**，各自通过 `client_id` 保留审计身份；只有分享给外部人员或设备时才单独签发 `read` 等低权限 Key，管理台 Key 单独保留。
 
 ## MCP 接入
 
@@ -52,12 +53,10 @@ stdio 桥接（推荐）：
     "pmemory": {
       "command": "C:\\Users\\Htryone\\AppData\\Local\\Programs\\Python\\Python314\\python.exe",
       "args": ["-m", "pmemory.mcp_stdio"],
-      "cwd": "D:\\P-Memory",
       "env": {
         "PMEMORY_URL": "http://127.0.0.1:8787",
         "PMEMORY_API_KEY": "<client-keys.txt 中 shared-ai 的 Key>",
         "PMEMORY_CLIENT_ID": "<审计身份，如 codex-desktop 或 generic-ai>",
-        "PMEMORY_DOMAIN": "<业务域，如 relay；不填则可读全库>",
         "PYTHONPATH": "D:\\P-Memory"
       }
     }
@@ -65,14 +64,14 @@ stdio 桥接（推荐）：
 }
 ```
 
-HTTP：`POST http://127.0.0.1:8787/mcp`；REST：`/api/...`，请求头 `X-API-Key` 或 `Authorization: Bearer`。共 19 个 MCP 工具，详见 `docs/API-MCP.md`。
+HTTP：`POST http://127.0.0.1:8787/mcp`；REST：`/api/...`，请求头 `X-API-Key` 或 `Authorization: Bearer`。共 21 个 MCP 工具，详见 `docs/API-MCP.md`。
 
-**业务隔离（可选但推荐）**：每个业务工作区在 MCP 配置里设 `PMEMORY_DOMAIN=<业务域>`（或 `--domain`；HTTP/REST 用请求头 `X-P-Memory-Domain`）。绑定后：
+**工作区自动隔离**：不要在所有会话共用一份配置里固定 `cwd=D:\\P-Memory` 或 `PMEMORY_DOMAIN`。桥接在未固定显式域时自动读取真实进程 cwd（或 `--workspace` / `PMEMORY_WORKSPACE`），发送 URL 编码的 `X-P-Memory-Workspace`；若客户端复用同一连接或桥接启动 cwd 不随会话变化，每次调用的 `workspace=<绝对 cwd>` 会覆盖它。`PMEMORY_DOMAIN` / `--domain` / `X-P-Memory-Domain` 只保留作显式兼容覆盖。
 
-- 读取（bootstrap 的 `compact_index`、`memory_search`、`memory_get_recent`、词表、详情）只返回“该业务域 + `general`”，其他业务域不可见；
-- 写入默认落入该业务域，跨业务偏好/通用规则显式传 `domain="general"`；写其他业务域会被拒绝；
-- 未绑定作用域的客户端保持原行为（全库可见，默认写 `general`），用于跨业务查询和管理；
-- 新业务：用 `memory_propose_term` 提议新 domain 和缺失词条（管理台也可建），批准后自动出现在所有客户端 `bootstrap.vocabulary.domains`，无需改代码；再给新工作区配上 `PMEMORY_DOMAIN=<新域>` 即可。
+- `bootstrap.domain_scope.state=bound`：读取只返回绑定业务域和 `general`，省略 `domain` 时写入绑定域；跨业务规则显式写 `general`，其他业务域拒绝。
+- `unbound`：只能显式读写 `general`；业务读写前调用 `memory_bind_workspace`。`unscoped`：旧客户端可宽读，但任何写入必须给绝对 `workspace` 或显式 `domain`；隐式写 `general` 在所有状态下都被拒绝。
+- 路径按完整目录边界做最长前缀匹配（如 `D:\\perca\\S` 不会误匹配 `D:\\perca\\S2`，更具体的子目录优先），一个业务域可绑定多个工作区，工作区禁止绑定 `general`。
+- 新业务 0 人工：`memory_bind_workspace(domain=新域, domain_name=..., domain_description=...)` 自动建域、绑定并补齐收尾日志核心词条，无需改代码或 MCP 配置；之后正常提议缺失的 entity/key。
 
 客户端零人工接入（用户只需第一次说“接入 P-Memory”）：
 
@@ -114,7 +113,7 @@ python scripts\verify-e2e.py
 python scripts\verify-client.py --client generic-ai
 ```
 
-- `run-tests.py`：隔离临时数据库运行 13 组自动化测试（含收尾日志原生追加、全局规则自更新/Key 无泄露轮换、启动脚本真实自动签发同步、DB 指令文档默认加载/版本历史、词表全生命周期、业务域作用域隔离与新业务域提议、权限矩阵、迁移兼容）。
+- `run-tests.py`：隔离临时数据库运行自动化测试（含上下文字节预算、自动升版、重复合并、命中强化与衰减、真实周期线程、收尾日志原生追加、全局规则自更新/Key 无泄露轮换、启动脚本真实自动签发同步、DB 指令文档、词表全生命周期、工作区最长前缀绑定、跨域隔离与重新归类后的来源归属重算）。
 - `verify-e2e.py`：随机端口真实服务进程，覆盖健康检查、bootstrap 默认加载、指令文档更新与重启持久化、词表、检索、版本、冲突、加密备份恢复、MCP stdio 双客户端、权限与 Key 撤销。
 - `verify-client.py`：只读接入验收，不写任何记忆。
 

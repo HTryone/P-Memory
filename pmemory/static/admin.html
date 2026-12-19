@@ -57,6 +57,9 @@
         <button id="recentBtn">最近记忆</button>
         <button id="refreshBtn">刷新选中</button>
         <button id="healthBtn">健康检查</button>
+        <button id="maintenanceStatusBtn">维护状态</button>
+        <button id="maintenancePreviewBtn">维护预览</button>
+        <button id="maintenanceRunBtn" class="warn">执行维护</button>
       </div>
       <label>当前记忆</label>
       <select id="memorySelect"></select>
@@ -644,6 +647,18 @@
       } catch (error) { fail(error); }
     }
     async function reindex() { try { show(await request('/api/admin/reindex', { method: 'POST', body: '{}' })); } catch (error) { fail(error); } }
+    async function maintenance(action, dryRun = true) {
+      try {
+        if (action === 'status') {
+          show(await request('/api/maintenance/status'));
+          return;
+        }
+        show(await request(`/api/maintenance/${action}`, {
+          method: 'POST',
+          body: JSON.stringify({ dry_run: dryRun })
+        }));
+      } catch (error) { fail(error); }
+    }
     async function deleteMemory(hard) {
       try {
         const params = new URLSearchParams({ hard: String(hard), reason: $('editReason').value || 'Dashboard delete' });
@@ -656,6 +671,11 @@
     $('recentBtn').onclick = recent;
     $('refreshBtn').onclick = detail;
     $('healthBtn').onclick = async () => { try { show(await request('/api/health')); } catch (error) { fail(error); } };
+    $('maintenanceStatusBtn').onclick = () => maintenance('status');
+    $('maintenancePreviewBtn').onclick = () => maintenance('run', true);
+    $('maintenanceRunBtn').onclick = () => {
+      if (window.confirm('确认立即执行一次合并与 importance 演化？')) maintenance('run', false);
+    };
     $('detailBtn').onclick = detail;
     $('sourceBtn').onclick = showSource;
     $('historyBtn').onclick = showHistory;

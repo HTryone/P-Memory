@@ -22,6 +22,13 @@ from pmemory.app import create_app
 from pmemory.config import Settings
 from pmemory.errors import AppError, NotFoundError, UnauthorizedError, ValidationError
 from pmemory.service import MemoryService
+from pmemory.workspace_paths import (
+    decode_workspace_header,
+    encode_workspace_header,
+    normalize_workspace_path,
+    suggest_workspace_domain,
+    workspace_is_within,
+)
 from pmemory import __version__
 
 
@@ -115,13 +122,13 @@ def test_http_auth_search_backup_restore() -> None:
         bootstrap_response = client.get("/api/bootstrap", headers=headers)
         assert bootstrap_response.status_code == 200
         bootstrap = bootstrap_response.json()
-        assert len(bootstrap["tools"]) == 19
+        assert len(bootstrap["tools"]) == 21
         assert isinstance(bootstrap["compact_index"], list)
         assert bootstrap["global_instructions"]["doc_key"] == "global-memory"
         assert "memory_bootstrap" in bootstrap["global_instructions"]["text"]
         assert "任务收尾与日志（强制）" in bootstrap["global_instructions"]["text"]
         assert bootstrap["onboarding"]["first_connect_checklist"]
-        assert bootstrap["onboarding"]["version"] == "1.3"
+        assert bootstrap["onboarding"]["version"] == "1.5"
         assert bootstrap["onboarding"]["workflows"]["closeout_log"]
         assert bootstrap["onboarding"]["workflows"]["sync_global_rules"]
         assert any(rule.startswith("CLOSEOUT LOG") for rule in bootstrap["read_rules"])
@@ -133,7 +140,7 @@ def test_http_auth_search_backup_restore() -> None:
         assert "--provision-key" in bootstrap["global_rules_sync"]["command"]
         assert f'--url "{base}"' in bootstrap["global_rules_sync"]["command"]
         assert "--key-file" in bootstrap["global_rules_sync"]["command"]
-        assert bootstrap["vocabulary"]["default_domain"] == "general"
+        assert bootstrap["vocabulary"]["default_domain"] is None
         assert {
             ("entity", "task"), ("key", "task_closeout_log"), ("tag", "日志")
         } <= {
@@ -145,12 +152,16 @@ def test_http_auth_search_backup_restore() -> None:
 
         source = client.post(
             "/api/sources", headers=headers,
-            json={"kind": "conversation", "title": "证据", "content": "用户要求记住：常驻城市是上海，中文关键词检索必须准确。"},
+            json={
+                "domain": "general", "kind": "conversation", "title": "证据",
+                "content": "用户要求记住：常驻城市是上海，中文关键词检索必须准确。",
+            },
         ).json()
         candidate = client.post(
             "/api/memories/candidates", headers=headers,
             json={
-                "entity": "user", "category": "USER_PROFILE", "key": "city", "value": "上海",
+                "domain": "general", "entity": "user", "category": "USER_PROFILE",
+                "key": "city", "value": "上海",
                 "type": "FACT", "confidence": 1.0, "source_ids": [source["source_id"]], "tags": ["城市"],
             },
         ).json()
@@ -197,7 +208,7 @@ def test_http_auth_search_backup_restore() -> None:
             "/mcp/messages", headers=headers,
             json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
         ).json()
-        assert len(tools["result"]["tools"]) == 19
+        assert len(tools["result"]["tools"]) == 21
         mcp_search = client.post(
             "/mcp/messages", headers=headers,
             json={
@@ -556,21 +567,21 @@ def test_mcp_stdio_two_clients_and_permissions() -> None:
         })
         assert initialized["result"]["serverInfo"]["name"] == "pmemory"
         tools = rpc(client_a, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
-        assert len(tools["result"]["tools"]) == 19
+        assert len(tools["result"]["tools"]) == 21
         bootstrap = rpc(client_a, {
             "jsonrpc": "2.0", "id": 3, "method": "tools/call",
             "params": {"name": "memory_bootstrap", "arguments": {}},
         })
         is_error, bootstrap_payload = tool_result(bootstrap)
         assert is_error is False and bootstrap_payload["system"] == "P-Memory"
-        assert len(bootstrap_payload["tools"]) == 19
+        assert len(bootstrap_payload["tools"]) == 21
         assert bootstrap_payload["onboarding"]["workflows"]["write_memory"]
         assert bootstrap_payload["onboarding"]["workflows"]["closeout_log"]
         assert bootstrap_payload["onboarding"]["workflows"]["sync_global_rules"]
         assert any(rule.startswith("CLOSEOUT LOG") for rule in bootstrap_payload["read_rules"])
         assert any(rule.startswith("GLOBAL RULE SELF-UPDATE") for rule in bootstrap_payload["read_rules"])
         assert bootstrap_payload["global_rules_sync"]["required"] is True
-        assert bootstrap_payload["vocabulary"]["default_domain"] == "general"
+        assert bootstrap_payload["vocabulary"]["default_domain"] is None
         assert isinstance(bootstrap_payload["compact_index"], list)
         assert bootstrap_payload["global_instructions"]["text"].count("ai-client-a") >= 1
         instruction_error, instruction_doc = tool_result(rpc(client_a, {
@@ -588,7 +599,7 @@ def test_mcp_stdio_two_clients_and_permissions() -> None:
         candidate_response = rpc(client_a, {
             "jsonrpc": "2.0", "id": 5, "method": "tools/call",
             "params": {"name": "memory_add_candidate", "arguments": {
-                "entity": "user", "category": "DEVICES", "key": "tablet_os",
+                "domain": "general", "entity": "user", "category": "DEVICES", "key": "tablet_os",
                 "value": "Redmi Pad SE 红米平板", "type": "FACT", "confidence": 1.0,
                 "detail": {"note": "用户明确说明的设备"}, "tags": ["设备"], "reason": "用户明确说明",
             }},
@@ -619,7 +630,7 @@ def test_mcp_stdio_two_clients_and_permissions() -> None:
         candidate_response = rpc(client_a, {
             "jsonrpc": "2.0", "id": 22, "method": "tools/call",
             "params": {"name": "memory_add_candidate", "arguments": {
-                "entity": "user", "category": "DEVICES", "key": "tablet_firmware",
+                "domain": "general", "entity": "user", "category": "DEVICES", "key": "tablet_firmware",
                 "value": "Redmi Pad SE 红米平板", "type": "FACT", "confidence": 1.0,
                 "detail": {"note": "用户明确说明的设备"}, "tags": ["设备"], "reason": "用户明确说明",
             }},
@@ -948,6 +959,445 @@ def test_business_domain_scope_and_new_domain_flow() -> None:
         thread.join(timeout=5)
 
 
+def test_workspace_binding_isolation_and_paths() -> None:
+    win = normalize_workspace_path("d:/PERCA/Project/")
+    assert win["path"] == r"d:\PERCA\Project"
+    assert win["key"] == r"d:\perca\project"
+    chinese_path = r"D:\项目\路径"
+    chinese_header = encode_workspace_header(chinese_path)
+    assert decode_workspace_header(chinese_header) == chinese_path
+    assert workspace_is_within(r"d:\perca\s\3hub", r"d:\perca\s", "\\")
+    assert not workspace_is_within(r"d:\perca\s2", r"d:\perca\s", "\\")
+    assert suggest_workspace_domain(r"D:\perca\S") == "perca-s"
+    assert suggest_workspace_domain(r"D:\general") == "workspace-general"
+    assert suggest_workspace_domain(r"D:\orgA\api", {"api"}) == "orga-api"
+    assert suggest_workspace_domain(r"D:\orgB\api", {"api", "orga-api"}) == "orgb-api"
+    unc = normalize_workspace_path("//Server/Share/Folder/")
+    assert unc["path"] == r"\\Server\Share\Folder"
+    assert unc["key"] == r"\\server\share\folder"
+    assert unc["separator"] == "\\" and unc["windows"] is True
+
+    settings = isolated_settings()
+    service = MemoryService(settings)
+    raw_admin, _ = service.keys.issue("admin", ["read", "write_candidate", "admin"], "workspace-admin")
+    raw_writer, _ = service.keys.issue(
+        "writer", ["read", "write_candidate"], "workspace-writer"
+    )
+    app = create_app(settings)
+    server, thread, base = launch_server(app)
+    processes: list[subprocess.Popen] = []
+
+    def spawn_stdio(cwd: str, *, domain: str = "") -> subprocess.Popen:
+        env = os.environ.copy()
+        env.update({
+            "PYTHONPATH": str(ROOT) + os.pathsep + env.get("PYTHONPATH", ""),
+            "PYTHONIOENCODING": "utf-8",
+            "PMEMORY_URL": base,
+            "PMEMORY_API_KEY": raw_admin,
+            "PMEMORY_CLIENT_ID": "workspace-stdio",
+        })
+        for name in ("PMEMORY_DOMAIN", "PMEMORY_DEFAULT_DOMAIN", "PMEMORY_WORKSPACE"):
+            env.pop(name, None)
+        if domain:
+            env["PMEMORY_DOMAIN"] = domain
+        process = subprocess.Popen(
+            [sys.executable, "-m", "pmemory.mcp_stdio"],
+            cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True, encoding="utf-8",
+        )
+        processes.append(process)
+        return process
+
+    def stdio_tool(process: subprocess.Popen, name: str, arguments: dict, request_id: int = 1):
+        process.stdin.write(json.dumps({
+            "jsonrpc": "2.0", "id": request_id, "method": "tools/call",
+            "params": {"name": name, "arguments": arguments},
+        }, ensure_ascii=False) + "\n")
+        process.stdin.flush()
+        line = process.stdout.readline()
+        assert line, process.stderr.read()
+        result = json.loads(line)["result"]
+        return bool(result.get("isError")), json.loads(result["content"][0]["text"])
+
+    try:
+        admin_headers = {"X-API-Key": raw_admin, "X-Client-Id": "workspace-admin"}
+        writer_headers = {"X-API-Key": raw_writer, "X-Client-Id": "workspace-writer"}
+        relay_root = r"C:\P-Memory-Test\Relay"
+        relay_child = relay_root + r"\Child"
+        relay_deep = relay_child + r"\Deep"
+        relay_similar = r"C:\P-Memory-Test\Relay2"
+        override_workspace = r"C:\P-Memory-Test\Override"
+
+        with httpx.Client(base_url=base, timeout=15.0) as client:
+            unscoped_source = client.post("/api/sources", headers=admin_headers, json={
+                "kind": "manual", "title": "no scope", "content": "no domain source",
+            })
+            assert unscoped_source.status_code == 409, unscoped_source.text
+            assert unscoped_source.json()["error"]["code"] == "DOMAIN_SCOPE_REQUIRED"
+
+            for domain, name in (("relay", "中转业务"), ("infra", "基础设施")):
+                created = client.post("/api/vocabulary/domains", headers=admin_headers, json={
+                    "domain": domain, "name": name, "description": f"{name} domain",
+                })
+                assert created.status_code == 200, created.text
+
+            def add_memory(domain: str, key: str, value: str, workspace: str | None = None) -> dict:
+                payload = {
+                    "entity": key, "category": "CONFIGURATION", "key": key,
+                    "value": value, "type": "FACT", "confidence": 1.0,
+                    "reason": "workspace isolation test",
+                }
+                if domain:
+                    payload["domain"] = domain
+                if workspace:
+                    payload["workspace"] = workspace
+                response = client.post(
+                    "/api/memories/candidates", headers=admin_headers, json=payload
+                )
+                assert response.status_code == 200, response.text
+                return response.json()
+
+            general_id = add_memory("general", "shared_note", "隔离令牌 通用")["memory_id"]
+            relay_id = add_memory("relay", "relay_note", "隔离令牌 中转")["memory_id"]
+            infra_id = add_memory("infra", "infra_note", "隔离令牌 基础设施")["memory_id"]
+            cross_merge = client.post("/api/memories/merge", headers=admin_headers, json={
+                "primary_id": general_id, "duplicate_id": relay_id,
+                "reason": "cross-domain merge must be rejected",
+            })
+            assert cross_merge.status_code == 409, cross_merge.text
+            assert cross_merge.json()["error"]["code"] == "CROSS_DOMAIN_MERGE_FORBIDDEN"
+
+            unbound_boot = client.get(
+                "/api/bootstrap", headers=admin_headers, params={"workspace": relay_similar}
+            )
+            assert unbound_boot.status_code == 200, unbound_boot.text
+            unbound_scope = unbound_boot.json()["domain_scope"]
+            assert unbound_scope["state"] == "unbound" and unbound_scope["scoped"] is False
+            assert unbound_scope["default_domain"] is None
+            assert unbound_scope["visible_domains"] == ["general"]
+            assert unbound_scope["workspace"]["path"] == relay_similar
+            assert unbound_scope["workspace"]["source"] == "tool_argument"
+
+            blocked = client.post("/api/memories/candidates", headers=writer_headers, json={
+                "workspace": relay_similar, "entity": "shared_note", "category": "PREFERENCES",
+                "key": "shared_note", "value": "不能隐式写 general",
+            })
+            assert blocked.status_code == 409, blocked.text
+            assert blocked.json()["error"]["code"] == "WORKSPACE_UNBOUND"
+            scoped_blocked = client.post("/api/memories/candidates", headers=writer_headers, json={
+                "workspace": relay_similar, "domain": "relay", "entity": "relay_note",
+                "category": "CONFIGURATION", "key": "relay_note", "value": "不能越级绑定",
+            })
+            assert scoped_blocked.status_code == 409, scoped_blocked.text
+            assert scoped_blocked.json()["error"]["code"] == "WORKSPACE_UNBOUND"
+
+            general_write = add_memory(
+                "general", "shared_note_2", "隔离令牌 显式通用写入", workspace=relay_similar
+            )
+            assert general_write["domain"] == "general"
+            unbound_search = client.post("/api/search", headers=admin_headers, json={
+                "workspace": relay_similar, "query": "隔离令牌", "limit": 20,
+            })
+            assert unbound_search.status_code == 200, unbound_search.text
+            unbound_ids = {
+                item["memory_id"] for item in unbound_search.json()["results"]
+            }
+            assert unbound_ids == {general_id, general_write["memory_id"]}, unbound_search.json()
+            assert client.post("/api/search", headers=admin_headers, json={
+                "workspace": relay_similar, "domain": "relay", "query": "隔离令牌",
+            }).json()["error"]["code"] == "WORKSPACE_UNBOUND"
+            assert client.get(
+                f"/api/memories/{relay_id}", headers=admin_headers,
+                params={"workspace": relay_similar},
+            ).status_code == 403
+
+            no_scope = client.post("/api/memories/candidates", headers=writer_headers, json={
+                "entity": "shared_note", "category": "PREFERENCES", "key": "shared_note",
+                "value": "没有作用域",
+            })
+            assert no_scope.status_code == 409, no_scope.text
+            assert no_scope.json()["error"]["code"] == "DOMAIN_SCOPE_REQUIRED"
+
+            general_bind = client.post("/api/workspaces/bind", headers=admin_headers, json={
+                "workspace": relay_root, "domain": "general",
+            })
+            assert general_bind.json()["error"]["code"] == "WORKSPACE_GENERAL_FORBIDDEN"
+            relative_bind = client.post("/api/workspaces/bind", headers=admin_headers, json={
+                "workspace": "relative/path", "domain": "orphan-domain",
+                "domain_name": "不应残留的业务域",
+            })
+            assert relative_bind.json()["error"]["code"] == "WORKSPACE_INVALID"
+            orphan_domains = client.get(
+                "/api/vocabulary", headers=admin_headers, params={"status": "ALL"}
+            ).json()["domains"]
+            assert "orphan-domain" not in {item["domain"] for item in orphan_domains}
+            forbidden_bind = client.post("/api/workspaces/bind", headers=writer_headers, json={
+                "workspace": relay_root, "domain": "relay",
+            })
+            assert forbidden_bind.status_code == 403
+
+            relay_bound = client.post("/api/workspaces/bind", headers=admin_headers, json={
+                "workspace": relay_root, "domain": "relay", "reason": "seed relay workspace",
+            })
+            assert relay_bound.status_code == 200, relay_bound.text
+            assert relay_bound.json()["domain"] == "relay"
+            assert relay_bound.json()["domain_created"] is False
+            failed_rebind = client.post("/api/workspaces/bind", headers=admin_headers, json={
+                "workspace": relay_root, "domain": "beta", "domain_name": "不应残留的改绑域",
+            })
+            assert failed_rebind.status_code == 409, failed_rebind.text
+            assert failed_rebind.json()["error"]["code"] == "WORKSPACE_ALREADY_BOUND"
+            domains_after_rebind = client.get(
+                "/api/vocabulary", headers=admin_headers, params={"status": "ALL"}
+            ).json()["domains"]
+            assert "beta" not in {item["domain"] for item in domains_after_rebind}
+            audit = client.get("/api/audit", headers=admin_headers, params={"limit": 50}).json()
+            relay_audit = next(
+                item for item in audit
+                if item["action"] == "workspace.bind" and item["detail"].get("domain") == "relay"
+            )
+            assert relay_audit["detail"]["reason"] == "seed relay workspace"
+            child_bound = client.post("/api/workspaces/bind", headers=admin_headers, json={
+                "workspace": relay_child, "domain": "nested",
+                "domain_name": "嵌套业务", "domain_description": "按最长路径隔离的业务",
+            })
+            assert child_bound.status_code == 200, child_bound.text
+            assert child_bound.json()["domain_created"] is True
+
+            longest_boot = client.get(
+                "/api/bootstrap", headers=admin_headers, params={"workspace": relay_deep}
+            ).json()
+            assert longest_boot["domain_scope"]["state"] == "bound"
+            assert longest_boot["domain_scope"]["default_domain"] == "nested"
+            assert longest_boot["domain_scope"]["visible_domains"] == ["nested", "general"]
+            assert longest_boot["domain_scope"]["workspace"]["binding"] == "nested"
+            assert {
+                item["domain"] for item in longest_boot["domain_scope"]["available_domains"]
+            } == {"nested", "general"}
+
+            normalized_boot = client.get(
+                "/api/bootstrap", headers=admin_headers,
+                params={"workspace": "c:/p-memory-test/relay/child/deep/"},
+            ).json()
+            assert normalized_boot["domain_scope"]["workspace"]["binding"] == "nested"
+            boundary_boot = client.get(
+                "/api/bootstrap", headers=admin_headers, params={"workspace": relay_similar}
+            ).json()
+            assert boundary_boot["domain_scope"]["state"] == "unbound"
+            chinese_boot = client.get("/api/bootstrap", headers={
+                **admin_headers, "X-P-Memory-Workspace": chinese_header,
+            }).json()
+            assert chinese_boot["domain_scope"]["workspace"]["path"] == chinese_path
+            assert chinese_boot["domain_scope"]["state"] == "unbound"
+
+            relay_boot = client.get(
+                "/api/bootstrap", headers=admin_headers, params={"workspace": relay_root}
+            ).json()
+            assert relay_boot["domain_scope"]["default_domain"] == "relay"
+            assert {
+                item["memory_id"] for item in relay_boot["compact_index"]
+            } <= {general_id, relay_id, general_write["memory_id"]}
+            assert infra_id not in {
+                item["memory_id"] for item in relay_boot["compact_index"]
+            }
+            relay_search = client.post("/api/search", headers=admin_headers, json={
+                "workspace": relay_root, "query": "隔离令牌", "limit": 20,
+            }).json()
+            found_ids = {item["memory_id"] for item in relay_search["results"]}
+            assert general_id in found_ids and relay_id in found_ids and infra_id not in found_ids
+            collision_boot = client.get(
+                "/api/bootstrap", headers=admin_headers,
+                params={"workspace": r"C:\Elsewhere\relay"},
+            ).json()
+            assert collision_boot["domain_scope"]["state"] == "unbound"
+            assert (
+                collision_boot["domain_scope"]["workspace"]["candidate_domain"]
+                == "elsewhere-relay"
+            )
+
+            relay_source = client.post("/api/sources", headers=admin_headers, json={
+                "domain": "relay", "kind": "manual", "title": "relay evidence",
+                "content": "relay-only evidence token",
+            }).json()
+            infra_source = client.post("/api/sources", headers=admin_headers, json={
+                "domain": "infra", "kind": "manual", "title": "infra evidence",
+                "content": "infra-only evidence token",
+            }).json()
+            assert client.get(
+                f"/api/sources/{relay_source['source_id']}", headers=admin_headers,
+                params={"workspace": relay_root},
+            ).status_code == 200
+            assert client.get(
+                f"/api/sources/{infra_source['source_id']}", headers=admin_headers,
+                params={"workspace": relay_root},
+            ).status_code == 403
+            visible_sources = client.get(
+                "/api/sources", headers=admin_headers, params={"workspace": relay_root},
+            ).json()
+            visible_source_ids = {item["source_id"] for item in visible_sources}
+            assert relay_source["source_id"] in visible_source_ids
+            assert infra_source["source_id"] not in visible_source_ids
+
+            default_relay = add_memory("", "relay_default", "默认落域", workspace=relay_root)
+            assert default_relay["domain"] == "relay"
+            assert client.post("/api/memories/candidates", headers=admin_headers, json={
+                "workspace": relay_root, "domain": "infra", "entity": "infra_note",
+                "category": "CONFIGURATION", "key": "infra_note", "value": "跨域拒绝",
+            }).json()["error"]["code"] == "FORBIDDEN"
+            cross_source = client.post(
+                "/api/memories/candidates", headers=admin_headers,
+                json={
+                    "workspace": relay_root, "entity": "relay_source_note",
+                    "category": "CONFIGURATION", "key": "relay_source_note",
+                    "value": "不能引用其他业务来源",
+                    "source_ids": [infra_source["source_id"]],
+                },
+            )
+            assert cross_source.status_code == 403, cross_source.text
+            cross_supersede = client.post(
+                "/api/memories/candidates", headers=admin_headers,
+                json={
+                    "workspace": relay_root, "entity": "relay_replace",
+                    "category": "CONFIGURATION", "key": "relay_replace",
+                    "value": "不能替代其他业务记忆",
+                    "supersedes": infra_id,
+                },
+            )
+            assert cross_supersede.status_code == 403, cross_supersede.text
+
+            visible_memory_count = app.state.service.store.connection().execute(
+                "SELECT COUNT(*) FROM memories WHERE status='ACTIVE' AND domain IN ('relay','general')"
+            ).fetchone()[0]
+            scoped_evolution = client.post(
+                "/api/maintenance/evolve", headers=admin_headers,
+                json={"workspace": relay_root, "dry_run": True},
+            ).json()
+            assert scoped_evolution["scanned"] == visible_memory_count
+
+            explicit_headers = {**admin_headers, "X-P-Memory-Domain": "infra"}
+            explicit_boot = client.get("/api/bootstrap", headers=explicit_headers).json()
+            assert explicit_boot["domain_scope"]["state"] == "explicit"
+            assert explicit_boot["domain_scope"]["default_domain"] == "infra"
+            mismatch = client.get("/api/bootstrap", headers={
+                **explicit_headers,
+                "X-P-Memory-Workspace": encode_workspace_header(relay_root),
+            })
+            assert mismatch.status_code == 409, mismatch.text
+            assert mismatch.json()["error"]["code"] == "WORKSPACE_DOMAIN_MISMATCH"
+            matched = client.get("/api/bootstrap", headers={
+                **admin_headers,
+                "X-P-Memory-Domain": "relay",
+                "X-P-Memory-Workspace": encode_workspace_header(relay_root),
+            }).json()
+            assert matched["domain_scope"]["state"] == "bound"
+            assert matched["domain_scope"]["default_domain"] == "relay"
+
+            def mcp_call(name: str, arguments: dict, headers: dict | None = None):
+                response = client.post("/mcp/messages", headers=headers or admin_headers, json={
+                    "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "params": {"name": name, "arguments": arguments},
+                })
+                assert response.status_code == 200, response.text
+                result = response.json()["result"]
+                return bool(result.get("isError")), json.loads(result["content"][0]["text"])
+
+            tool_workspace = r"C:\P-Memory-Test\MCP Tool"
+            tool_headers = {
+                **admin_headers,
+                "X-P-Memory-Workspace": encode_workspace_header(tool_workspace),
+            }
+            error_flag, mcp_unbound = mcp_call("memory_bootstrap", {}, tool_headers)
+            assert error_flag is False and mcp_unbound["domain_scope"]["state"] == "unbound"
+            error_flag, mcp_bound = mcp_call("memory_bind_workspace", {
+                "domain": "mcptool", "domain_name": "MCP 工具业务",
+                "domain_description": "由 MCP 自动创建", "reason": "zero-touch binding",
+            }, tool_headers)
+            assert error_flag is False and mcp_bound["domain"] == "mcptool"
+            assert mcp_bound["domain_created"] is True
+            error_flag, mcp_boot = mcp_call("memory_bootstrap", {}, tool_headers)
+            assert error_flag is False
+            assert mcp_boot["domain_scope"]["state"] == "bound"
+            assert mcp_boot["domain_scope"]["default_domain"] == "mcptool"
+            error_flag, mcp_write = mcp_call("memory_add_candidate", {
+                "entity": "mcp_note", "category": "CONFIGURATION", "key": "mcp_note",
+                "value": "MCP 自动落域", "type": "FACT", "confidence": 1.0,
+                "reason": "bound default write",
+            }, tool_headers)
+            assert error_flag is False and mcp_write["domain"] == "mcptool"
+
+            unbound_process = spawn_stdio(str(ROOT))
+            error_flag, stdio_unbound = stdio_tool(unbound_process, "memory_bootstrap", {})
+            assert error_flag is False
+            assert stdio_unbound["domain_scope"]["state"] == "unbound"
+            assert stdio_unbound["domain_scope"]["workspace"]["path"] == str(ROOT)
+            assert stdio_unbound["domain_scope"]["workspace"]["source"] == "request_header"
+            assert stdio_unbound["domain_scope"]["workspace"]["candidate_domain"] == "pmemory"
+            error_flag, stdio_blocked = stdio_tool(unbound_process, "memory_add_candidate", {
+                "entity": "shared_note", "category": "PREFERENCES", "key": "shared_note",
+                "value": "stdio 自动 cwd 不应盲写",
+            }, request_id=2)
+            assert error_flag is True
+            assert stdio_blocked["error"]["code"] == "WORKSPACE_UNBOUND"
+
+            root_bind = client.post("/api/workspaces/bind", headers=admin_headers, json={
+                "workspace": str(ROOT), "domain": "stdio", "domain_name": "stdio 业务",
+            })
+            assert root_bind.status_code == 200, root_bind.text
+            assert root_bind.json()["domain_created"] is True
+            error_flag, stdio_bound = stdio_tool(
+                unbound_process, "memory_bootstrap", {}, request_id=3
+            )
+            assert error_flag is False
+            assert stdio_bound["domain_scope"]["state"] == "bound"
+            assert stdio_bound["domain_scope"]["default_domain"] == "stdio"
+
+            override_bind = client.post("/api/workspaces/bind", headers=admin_headers, json={
+                "workspace": override_workspace, "domain": "infra",
+            })
+            assert override_bind.status_code == 200
+            error_flag, override_boot = stdio_tool(
+                unbound_process, "memory_bootstrap",
+                {"workspace": override_workspace}, request_id=4,
+            )
+            assert error_flag is False
+            assert override_boot["domain_scope"]["default_domain"] == "infra"
+            assert override_boot["domain_scope"]["workspace"]["source"] == "tool_argument"
+
+            explicit_process = spawn_stdio(str(ROOT), domain="infra")
+            error_flag, explicit_stdio = stdio_tool(
+                explicit_process, "memory_bootstrap", {}, request_id=1
+            )
+            assert error_flag is False
+            assert explicit_stdio["domain_scope"]["state"] == "explicit"
+            assert explicit_stdio["domain_scope"]["default_domain"] == "infra"
+
+            unbound = client.post("/api/workspaces/unbind", headers=admin_headers, json={
+                "workspace": relay_root, "reason": "test unbind",
+            })
+            assert unbound.status_code == 200, unbound.text
+            unbound_after = client.get(
+                "/api/bootstrap", headers=admin_headers, params={"workspace": relay_root}
+            ).json()
+            assert unbound_after["domain_scope"]["state"] == "unbound"
+            bindings = client.get(
+                "/api/workspaces", headers=admin_headers, params={"include_inactive": True}
+            ).json()["bindings"]
+            inactive = next(
+                item for item in bindings if item["workspace_key"] == r"c:\p-memory-test\relay"
+            )
+            assert inactive["active"] is False
+    finally:
+        for process in processes:
+            try:
+                if process.stdin:
+                    process.stdin.close()
+                process.wait(timeout=5)
+            except Exception:
+                process.kill()
+        server.should_exit = True
+        thread.join(timeout=5)
+
+
 def _expect_code(code: str, fn) -> None:
     try:
         fn()
@@ -1119,6 +1569,78 @@ def test_vocabulary_lifecycle_and_reclassify() -> None:
     assert status >= 10 and payload["counts"].get("ACTIVE", 0) >= 5
 
 
+def test_reclassify_refreshes_source_domain() -> None:
+    settings = isolated_settings()
+    service = MemoryService(settings)
+    store = service.store
+    base = {"actor_id": "key_ai", "client_id": "ai-client"}
+
+    source = store.create_source(
+        kind="document",
+        title="Reclassify evidence",
+        content="Evidence follows the reclassified memory.",
+        domain="general",
+        **base,
+    )
+    created = store.add_candidate(
+        domain="general",
+        entity="user",
+        category="TECHNICAL",
+        key="editor_technical",
+        value="Source ownership should follow its memory.",
+        memory_type="FACT",
+        detail={},
+        source_ids=[source["source_id"]],
+        tags=["迁移"],
+        confidence=1.0,
+        reason="reclassify source ownership test",
+        auto_register_terms=True,
+        **base,
+    )
+    assert store.get_source(source["source_id"])["domain"] == "general"
+
+    store.create_domain("alpha", name="Alpha", description="Alpha project", **base)
+    reclassified = store.reclassify_memory(
+        created["memory_id"],
+        domain="alpha",
+        reason="Move project-specific memory to its business domain",
+        auto_register_terms=True,
+        **base,
+    )
+
+    assert reclassified["domain"] == "alpha"
+    assert store.get_source(source["source_id"])["domain"] == "alpha"
+    assert store.source_visibility_domains(source["source_id"]) == ["alpha"]
+    assert store.history(created["memory_id"])[-1]["event"] == "RECLASSIFY"
+
+    store.create_domain("beta", name="Beta", description="Beta project", **base)
+    shared = store.add_candidate(
+        domain="beta",
+        entity="user",
+        category="TECHNICAL",
+        key="editor_technical",
+        value="Another domain also references the source.",
+        memory_type="FACT",
+        detail={},
+        source_ids=[source["source_id"]],
+        tags=["迁移"],
+        confidence=1.0,
+        reason="create shared source reference",
+        auto_register_terms=True,
+        **base,
+    )
+    store.reclassify_memory(
+        shared["memory_id"],
+        domain="beta",
+        reason="Refresh source ownership after another reclassification",
+        auto_register_terms=True,
+        **base,
+    )
+
+    assert store.get_source(source["source_id"])["domain"] is None
+    assert store.source_visibility_domains(source["source_id"]) == ["alpha", "beta"]
+
+
 def test_granular_scopes_http() -> None:
     settings = isolated_settings()
     service = MemoryService(settings)
@@ -1146,7 +1668,8 @@ def test_granular_scopes_http() -> None:
             assert boot_vocab["permissions"]["can"]["manage_vocabulary"] is True
 
             memory = client.post("/api/memories/candidates", headers=admin_headers, json={
-                "entity": "user", "category": "PREFERENCES", "key": "scope_editor", "value": "VS Code",
+                "domain": "general", "entity": "user", "category": "PREFERENCES",
+                "key": "scope_editor", "value": "VS Code",
                 "type": "PREFERENCE", "confidence": 1.0, "reason": "scope test",
             }).json()
             memory_id = memory["memory_id"]
@@ -1161,7 +1684,8 @@ def test_granular_scopes_http() -> None:
             assert client.get("/api/keys", headers=memory_headers).status_code == 403
 
             proposal = client.post("/api/vocabulary/proposals", headers={"X-API-Key": raw_propose}, json={
-                "dimension": "key", "category": "TECHNICAL", "canonical_name": "proposed_only",
+                "domain": "general", "dimension": "key", "category": "TECHNICAL",
+                "canonical_name": "proposed_only",
                 "definition": "proposer key",
             })
             assert proposal.status_code == 200, proposal.text
@@ -1177,12 +1701,14 @@ def test_granular_scopes_http() -> None:
             )
             assert approved.status_code == 200 and approved.json()["status"] == "ACTIVE"
             auto_active = client.post("/api/vocabulary/proposals", headers=vocab_headers, json={
-                "dimension": "key", "category": "TECHNICAL", "canonical_name": "manager_term",
+                "domain": "general", "dimension": "key", "category": "TECHNICAL",
+                "canonical_name": "manager_term",
                 "definition": "auto active",
             })
             assert auto_active.status_code == 200 and auto_active.json()["status"] == "ACTIVE"
             assert client.post("/api/vocabulary/proposals", headers=memory_headers, json={
-                "dimension": "key", "category": "TECHNICAL", "canonical_name": "memory_term",
+                "domain": "general", "dimension": "key", "category": "TECHNICAL",
+                "canonical_name": "memory_term",
             }).status_code == 403
             assert client.get("/api/vocabulary", headers=admin_headers).json()["default_domain"] == "general"
             assert client.get("/api/vocabulary/proposals", headers=admin_headers).json()["terms"] == []
@@ -1666,3 +2192,259 @@ def test_start_server_script_auto_provisions_and_syncs_known_clients() -> None:
             cwd=str(temporary), env=environment, capture_output=True, text=True,
             encoding="utf-8", timeout=30,
         )
+
+
+def test_bounded_bootstrap_context() -> None:
+    settings = isolated_settings().with_overrides(
+        vocabulary_max_bytes=2600,
+        compact_index_max_bytes=1400,
+        bootstrap_max_bytes=45000,
+    )
+    service = MemoryService(settings)
+    for index in range(60):
+        service.store.add_memory(
+            entity="user",
+            category="TECHNICAL",
+            key=f"bounded_bootstrap_topic_{index:03d}",
+            value=(
+                f"第 {index} 条经验：这是用于验证记忆库上下文预算的较长技术结论，"
+                "详细说明应当只在按需检索时加载，默认工作记忆必须保持有界。"
+            ),
+            memory_type="FACT",
+            status="ACTIVE",
+            confidence=0.99,
+            importance=0.65,
+            detail={},
+            source_ids=[],
+            tags=["context-budget"],
+            valid_from=None,
+            valid_until=None,
+            actor_id="test",
+            client_id="test",
+        )
+    boot = service.bootstrap("budget-test", compact_limit=100)
+    encoded = json.dumps(boot, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    assert len(encoded) <= settings.bootstrap_max_bytes
+    assert boot["context_budget"]["vocabulary_terms_truncated"] is True
+    assert boot["vocabulary"]["details_omitted"] is True
+    assert boot["vocabulary"]["terms"]
+    assert all("definition" not in term for term in boot["vocabulary"]["terms"])
+    assert 0 < boot["compact_index_count"] < 60
+    assert boot["compact_index_truncated"] is True
+
+
+def test_candidate_auto_supersede_and_importance_update() -> None:
+    settings = isolated_settings()
+    service = MemoryService(settings)
+    store = service.store
+    first = store.add_candidate(
+        entity="user",
+        category="PREFERENCES",
+        key="editor_state",
+        value="首选编辑器 VS Code",
+        memory_type="PREFERENCE",
+        detail={"theme": "dark"},
+        source_ids=[],
+        tags=["编辑器"],
+        confidence=1.0,
+        reason="用户确认",
+        actor_id="test",
+        client_id="test",
+    )
+    updated = store.add_candidate(
+        entity="user",
+        category="PREFERENCES",
+        key="editor_state",
+        value="首选编辑器 Cursor",
+        memory_type="PREFERENCE",
+        detail={"theme": "light"},
+        source_ids=[],
+        tags=["AI编辑器"],
+        confidence=1.0,
+        reason="用户明确更改",
+        actor_id="test",
+        client_id="test",
+    )
+    assert updated["candidate_status"] == "AUTO_UPDATED"
+    assert updated["memory_id"] == first["memory_id"]
+    assert updated["version"] == 2
+    assert updated["value"] == "首选编辑器 Cursor"
+    assert updated["previous_value"] == "首选编辑器 VS Code"
+    assert [item["event"] for item in store.history(first["memory_id"])] == ["ADD", "SUPERSEDE"]
+
+    weaker = store.add_candidate(
+        entity="user",
+        category="PREFERENCES",
+        key="editor_state",
+        value="首选编辑器 Vim",
+        memory_type="GOAL",
+        detail={},
+        source_ids=[],
+        tags=[],
+        confidence=1.0,
+        reason="低等级候选不应覆盖",
+        actor_id="test",
+        client_id="test",
+    )
+    assert weaker["candidate_status"] == "CONFLICT_CREATED"
+    assert store.get_memory(first["memory_id"])["value"] == "首选编辑器 Cursor"
+
+    explicit = store.add_candidate(
+        entity="user",
+        category="PREFERENCES",
+        key="editor_state",
+        value="首选编辑器 Vim",
+        memory_type="INFERENCE",
+        detail={},
+        source_ids=[],
+        tags=[],
+        confidence=0.5,
+        supersedes=first["memory_id"],
+        reason="明确指定替代关系",
+        actor_id="test",
+        client_id="test",
+    )
+    assert explicit["candidate_status"] == "AUTO_UPDATED"
+    assert explicit["value"] == "首选编辑器 Vim"
+
+    manual = store.update_memory(
+        first["memory_id"],
+        value=None,
+        detail=None,
+        reason="手动调整关注度",
+        actor_id="test",
+        client_id="test",
+        importance=0.2,
+    )
+    assert manual["importance"] == 0.2
+    assert manual["importance_base"] == 0.2
+    assert manual["auto_delta"] == 0.0
+
+
+def test_self_consolidation_and_bounded_evolution() -> None:
+    settings = isolated_settings()
+    service = MemoryService(settings)
+    store = service.store
+    first = store.add_memory(
+        entity="user",
+        category="TECHNICAL",
+        key="migration_backup_rule",
+        value="数据库迁移前必须完整备份并验证恢复流程，然后再执行升级操作。",
+        memory_type="FACT",
+        status="ACTIVE",
+        confidence=0.99,
+        importance=0.6,
+        detail={"source": "manual"},
+        source_ids=[],
+        tags=["迁移"],
+        valid_from=None,
+        valid_until=None,
+        actor_id="test",
+        client_id="test",
+    )
+    duplicate = store.add_memory(
+        entity="user",
+        category="TECHNICAL",
+        key="database_migration_backup",
+        value="数据库迁移前必须完整备份并验证恢复流程，然后再执行升级操作",
+        memory_type="FACT",
+        status="ACTIVE",
+        confidence=0.95,
+        importance=0.5,
+        detail={"copied": True},
+        source_ids=[],
+        tags=["数据库"],
+        valid_from=None,
+        valid_until=None,
+        actor_id="test",
+        client_id="test",
+    )
+    plan = service.consolidate(dry_run=True, threshold=0.86)
+    assert plan["candidate_count"] == 1
+    assert store.get_memory(duplicate["memory_id"])["status"] == "ACTIVE"
+    applied = service.consolidate(dry_run=False, threshold=0.86)
+    assert applied["merged_count"] == 1
+    primary = store.get_memory(first["memory_id"], detail=True)
+    archived = store.get_memory(duplicate["memory_id"])
+    assert primary["status"] == "ACTIVE"
+    assert archived["status"] == "ARCHIVED"
+    assert duplicate["memory_id"] in primary["detail"]["merged_from"]
+    assert "数据库" in primary["tags"]
+
+    for _ in range(10):
+        store.record_usage([first["memory_id"]])
+    dry = service.evolve(dry_run=True)
+    assert dry["adjusted_count"] >= 1
+    assert store.get_memory(first["memory_id"])["importance"] == 0.6
+    applied_evolution = service.evolve(dry_run=False)
+    assert applied_evolution["reinforced_count"] >= 1
+    reinforced = store.get_memory(first["memory_id"])
+    assert abs(reinforced["importance"] - 0.7) < 0.00001
+    for _ in range(20):
+        store.record_usage([first["memory_id"]])
+    service.evolve(dry_run=False)
+    assert 0.7 < store.get_memory(first["memory_id"])["importance"] <= 0.75
+
+    with store.transaction() as connection:
+        connection.execute(
+            """UPDATE memories
+               SET importance=0.7, importance_base=0.6, auto_delta=0.1, reinforced_hits=0,
+                   last_used_at='2020-01-01T00:00:00.000Z',
+                   importance_updated_at='2020-01-01T00:00:00.000Z',
+                   updated_at='2020-01-01T00:00:00.000Z'
+               WHERE memory_id=?""",
+            (first["memory_id"],),
+        )
+    decay = service.evolve(dry_run=False)
+    assert decay["decayed_count"] >= 1
+    assert 0.6 < store.get_memory(first["memory_id"])["importance"] < 0.7
+
+    report = service.run_maintenance(dry_run=False)
+    assert report["dry_run"] is False
+    status = service.maintenance_status()
+    assert status["last_run"] is not None
+    assert status["last_report"]["evolution"]["scanned"] >= 1
+
+
+def test_periodic_maintenance_and_mcp_entry() -> None:
+    settings = isolated_settings().with_overrides(
+        maintenance_enabled=True,
+        maintenance_interval_seconds=60,
+    )
+    service = MemoryService(settings)
+    raw_key, _ = service.keys.issue("periodic-admin", ["read", "write_candidate", "admin"], "test-admin")
+    headers = {"x-api-key": raw_key, "x-client-id": "periodic-admin"}
+    from pmemory.mcp import call_tool
+
+    mcp_status = call_tool(service, "memory_maintenance", {"action": "status"}, headers)
+    assert mcp_status["enabled"] is True and mcp_status["interval_seconds"] == 60
+    mcp_dry_run = call_tool(
+        service,
+        "memory_maintenance",
+        {"action": "run", "dry_run": True},
+        headers,
+    )
+    assert mcp_dry_run["dry_run"] is True
+
+    service.store.set_meta("maintenance_last_run", "2020-01-01T00:00:00.000Z")
+    app = create_app(settings)
+    server, thread, base = launch_server(app)
+    try:
+        deadline = time.time() + 5
+        report = None
+        while time.time() < deadline:
+            status = httpx.get(
+                f"{base}/api/maintenance/status",
+                headers=headers,
+                timeout=2,
+            ).json()
+            report = status.get("last_report")
+            if report is not None and status.get("last_run") != "2020-01-01T00:00:00.000Z":
+                break
+            time.sleep(0.05)
+        assert report is not None
+        assert report["dry_run"] is False
+        assert report["consolidation"]["merged_count"] == 0
+    finally:
+        server.should_exit = True
+        thread.join(timeout=5)

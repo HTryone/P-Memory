@@ -63,6 +63,14 @@ def main() -> int:
     history_doc.add_argument("--include-content", action="store_true")
 
     doctor = subparsers.add_parser("doctor", help="Show service health")
+    maintenance = subparsers.add_parser(
+        "maintenance", help="Inspect or run periodic memory self-maintenance"
+    )
+    maintenance.add_argument(
+        "action", choices=["status", "run", "consolidate", "evolve"], nargs="?", default="status"
+    )
+    maintenance.add_argument("--apply", action="store_true", help="Apply changes (default is dry-run)")
+    maintenance.add_argument("--threshold", type=float, default=0.86)
     subparsers.add_parser("reindex", help="Rebuild the FTS5 keyword index")
 
     args = parser.parse_args()
@@ -121,6 +129,30 @@ def main() -> int:
         return 0
     if args.command == "doctor":
         _print(service.store.health())
+        return 0
+    if args.command == "maintenance":
+        if args.action == "status":
+            _print(service.maintenance_status())
+        elif args.action == "consolidate":
+            _print(service.consolidate(
+                dry_run=not args.apply,
+                threshold=args.threshold,
+                actor_id="cli",
+                client_id="pmemory-cli",
+            ))
+        elif args.action == "evolve":
+            _print(service.evolve(
+                dry_run=not args.apply,
+                actor_id="cli",
+                client_id="pmemory-cli",
+            ))
+        else:
+            _print(service.run_maintenance(
+                dry_run=not args.apply,
+                threshold=args.threshold,
+                actor_id="cli",
+                client_id="pmemory-cli",
+            ))
         return 0
     if args.command == "reindex":
         _print(service.store.rebuild_index())

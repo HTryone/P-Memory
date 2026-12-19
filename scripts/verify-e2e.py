@@ -155,7 +155,7 @@ def main() -> int:
             check(health["status"] == "healthy" and health["fts5"] == "ok", "health and FTS5")
             check(health["stats"]["memory_count"] == 0, "clean production-like database")
             bootstrap = client.get("/api/bootstrap").json()
-            check(len(bootstrap["tools"]) == 19 and bootstrap["system"] == "P-Memory", "bootstrap protocol")
+            check(len(bootstrap["tools"]) == 21 and bootstrap["system"] == "P-Memory", "bootstrap protocol")
             check(
                 bool(bootstrap["onboarding"]["first_connect_checklist"])
                 and bool(bootstrap["onboarding"]["workflows"]["write_memory"])
@@ -178,7 +178,7 @@ def main() -> int:
                 "bootstrap default-loads global memory and instructions",
             )
             check(
-                bootstrap["vocabulary"]["default_domain"] == "general"
+                bootstrap["vocabulary"]["default_domain"] is None
                 and any(term["canonical_name"] == "user" for term in bootstrap["vocabulary"]["terms"]),
                 "bootstrap vocabulary",
             )
@@ -188,11 +188,11 @@ def main() -> int:
             check(unauthorized.status_code == 401, "unauthorized rejected")
 
             source = client.post("/api/sources", json={
-                "kind": "conversation", "title": "E2E 原始证据",
+                "domain": "general", "kind": "conversation", "title": "E2E 原始证据",
                 "content": "用户明确说：我的常用平板是 Redmi Pad SE，也就是红米平板。",
             }).json()
             candidate = client.post("/api/memories/candidates", json={
-                "entity": "user", "category": "DEVICES", "key": "device_tablet",
+                "domain": "general", "entity": "user", "category": "DEVICES", "key": "device_tablet",
                 "value": "Redmi Pad SE 红米平板", "type": "FACT", "confidence": 1.0,
                 "detail": {"note": "用户明确说明", "confirmed": True},
                 "source_ids": [source["source_id"]], "tags": ["设备"], "reason": "用户明确说明",
@@ -224,7 +224,8 @@ def main() -> int:
             check([item["version"] for item in versions] == [1, 2, 3, 4], "history snapshots")
 
             city = client.post("/api/memories/candidates", json={
-                "entity": "user", "category": "USER_PROFILE", "key": "city", "value": "上海",
+                "domain": "general", "entity": "user", "category": "USER_PROFILE",
+                "key": "city", "value": "上海",
                 "type": "FACT", "confidence": 1.0, "tags": ["城市"], "reason": "E2E 城市测试",
             }).json()
             city_id = city["memory_id"]
@@ -238,6 +239,126 @@ def main() -> int:
             }).json()
             restored_city = client.get(f"/api/memories/{city_id}").json()
             check(restore_result["restored_database_sha256"] == backup["database_sha256"] and restored_city["value"] == "北京市", "backup restore")
+
+            workspace_one = r"D:\PMemoryE2E\Workspace"
+            workspace_mcp = r"D:\PMemoryE2E\MCP"
+            unbound_boot = client.get(
+                "/api/bootstrap", params={"workspace": workspace_one}
+            ).json()
+            check(
+                unbound_boot["domain_scope"]["state"] == "unbound"
+                and unbound_boot["domain_scope"]["default_domain"] is None
+                and unbound_boot["domain_scope"]["visible_domains"] == ["general"],
+                "unbound workspace is limited to general",
+            )
+            blocked_write = client.post("/api/memories/candidates", json={
+                "workspace": workspace_one, "entity": "user", "category": "PREFERENCES",
+                "key": "e2e_workspace_note", "value": "不应隐式写入 general",
+            })
+            check(
+                blocked_write.status_code == 409
+                and blocked_write.json()["error"]["code"] == "WORKSPACE_UNBOUND",
+                "unbound workspace blocks implicit general write",
+            )
+            general_note = client.post("/api/memories/candidates", json={
+                "workspace": workspace_one, "domain": "general",
+                "entity": "user", "category": "PREFERENCES", "key": "e2e_workspace_note",
+                "value": "E2E 工作区隔离 公共规则", "type": "PREFERENCE",
+                "confidence": 1.0, "reason": "explicit shared preference",
+            }).json()
+            check(
+                general_note["candidate_status"] == "CREATED"
+                and general_note["domain"] == "general",
+                "unbound workspace allows explicit general write",
+            )
+            forbidden_bind = client.post("/api/workspaces/bind", json={
+                "workspace": workspace_one, "domain": "general",
+            })
+            check(
+                forbidden_bind.status_code in {400, 422}
+                and forbidden_bind.json()["error"]["code"] == "WORKSPACE_GENERAL_FORBIDDEN",
+                "general cannot be bound as a workspace domain",
+            )
+            bound = client.post("/api/workspaces/bind", json={
+                "workspace": workspace_one, "domain": "e2e-space",
+                "domain_name": "E2E 工作区业务",
+                "domain_description": "isolated production-like workspace",
+            }).json()
+            bound_boot = client.get(
+                "/api/bootstrap", params={"workspace": workspace_one}
+            ).json()
+            check(
+                bound["domain_created"] is True
+                and bound_boot["domain_scope"]["state"] == "bound"
+                and bound_boot["domain_scope"]["default_domain"] == "e2e-space"
+                and bound_boot["domain_scope"]["visible_domains"] == ["e2e-space", "general"],
+                "workspace creates and binds a new business domain",
+            )
+            business_note = client.post("/api/memories/candidates", json={
+                "workspace": workspace_one, "entity": "e2e_item",
+                "category": "CONFIGURATION", "key": "e2e_item_note",
+                "value": "E2E 工作区隔离 业务记忆", "type": "FACT",
+                "confidence": 1.0, "reason": "bound default write",
+            }).json()
+            check(
+                business_note["candidate_status"] == "CREATED"
+                and business_note["domain"] == "e2e-space",
+                "bound workspace writes to its business domain by default",
+            )
+            workspace_search = client.post("/api/search", json={
+                "workspace": workspace_one, "query": "E2E 工作区隔离", "limit": 20,
+            }).json()
+            workspace_ids = {item["memory_id"] for item in workspace_search["results"]}
+            check(
+                workspace_ids == {general_note["memory_id"], business_note["memory_id"]},
+                "bound workspace reads its domain plus general only",
+            )
+            explicit_boot = client.get("/api/bootstrap", headers={
+                **admin_headers, "X-P-Memory-Domain": "e2e-space",
+            }).json()
+            check(
+                explicit_boot["domain_scope"]["state"] == "explicit"
+                and explicit_boot["domain_scope"]["default_domain"] == "e2e-space",
+                "explicit domain header remains compatible",
+            )
+
+            def mcp_http(name: str, arguments: dict) -> tuple[bool, object]:
+                response = client.post("/mcp/messages", json={
+                    "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "params": {"name": name, "arguments": arguments},
+                })
+                result = response.json()["result"]
+                return bool(result.get("isError")), json.loads(result["content"][0]["text"])
+
+            mcp_unbound_error, mcp_unbound = mcp_http(
+                "memory_bootstrap", {"workspace": workspace_mcp}
+            )
+            mcp_bind_error, mcp_bind = mcp_http("memory_bind_workspace", {
+                "workspace": workspace_mcp, "domain": "e2e-mcp",
+                "domain_name": "E2E MCP", "domain_description": "MCP workspace binding",
+                "reason": "end-to-end binding",
+            })
+            mcp_after_error, mcp_after = mcp_http(
+                "memory_bootstrap", {"workspace": workspace_mcp}
+            )
+            check(
+                not mcp_unbound_error and mcp_unbound["domain_scope"]["state"] == "unbound"
+                and not mcp_bind_error and mcp_bind["domain_created"] is True
+                and not mcp_after_error
+                and mcp_after["domain_scope"]["default_domain"] == "e2e-mcp",
+                "MCP binding creates and immediately activates workspace scope",
+            )
+            unbound = client.post("/api/workspaces/unbind", json={
+                "workspace": workspace_one, "reason": "E2E unbind verification",
+            }).json()
+            unbound_after = client.get(
+                "/api/bootstrap", params={"workspace": workspace_one}
+            ).json()
+            check(
+                unbound["active"] is False
+                and unbound_after["domain_scope"]["state"] == "unbound",
+                "unbind immediately restores unbound protection",
+            )
 
             onboarding_doc = client.get("/api/instructions/client-onboarding").json()
             check(
@@ -328,7 +449,7 @@ def main() -> int:
         initialized = client_a.rpc("initialize", {"protocolVersion": "2025-06-18", "clientInfo": {"name": "e2e-a", "version": "1.0"}})
         check(initialized["result"]["serverInfo"]["name"] == "pmemory", "MCP stdio initialize")
         tools = client_a.rpc("tools/list")
-        check(len(tools["result"]["tools"]) == 19, "MCP tools/list")
+        check(len(tools["result"]["tools"]) == 21, "MCP tools/list")
         instruction_error, instruction_doc = client_a.tool("memory_get_instruction", {"doc_key": "client-onboarding"})
         check(
             not instruction_error and instruction_doc["doc_key"] == "client-onboarding"
@@ -343,7 +464,7 @@ def main() -> int:
         })
         check(not error_a and not error_b and registered_a["registered"] and registered_b["registered"], "MCP client registration")
         error_missing, missing = client_a.tool("memory_add_candidate", {
-            "entity": "user", "category": "PREFERENCES", "key": "favorite_editor",
+            "domain": "general", "entity": "user", "category": "PREFERENCES", "key": "favorite_editor",
             "value": "VS Code 编辑器", "type": "PREFERENCE", "confidence": 1.0,
             "detail": {"reason": "用户明确偏好"}, "tags": ["工具"], "reason": "MCP 客户端 A 提交",
         })
@@ -370,7 +491,7 @@ def main() -> int:
                 "admin approves vocabulary term",
             )
         error_add, added = client_a.tool("memory_add_candidate", {
-            "entity": "user", "category": "PREFERENCES", "key": "preferred_editor",
+            "domain": "general", "entity": "user", "category": "PREFERENCES", "key": "preferred_editor",
             "value": "VS Code 编辑器", "type": "PREFERENCE", "confidence": 1.0,
             "detail": {"reason": "用户明确偏好"}, "tags": ["工具"], "reason": "MCP 客户端 A 提交",
         })
@@ -381,7 +502,7 @@ def main() -> int:
         error_detail, shared_detail = client_b.tool("memory_get_detail", {"memory_id": added["memory_id"]})
         check(not error_detail and shared_detail["detail"]["reason"] == "用户明确偏好", "MCP client B expands detail")
         error_denied, denied = client_read.tool("memory_add_candidate", {
-            "entity": "user", "category": "DEVICES", "key": "x", "value": "y",
+            "domain": "general", "entity": "user", "category": "DEVICES", "key": "x", "value": "y",
         })
         check(error_denied and denied["error"]["code"] == "FORBIDDEN", "MCP read-only key cannot write")
         error_log1, log1 = client_a.tool("memory_add_candidate", {
@@ -421,9 +542,20 @@ def main() -> int:
             check(health_after["status"] == "healthy" and health_after["fts5"] == "ok", "health after restart")
             boot_after = client.get("/api/bootstrap").json()
             check(
-                boot_after["schema_version"] == "2"
+                boot_after["schema_version"] == "4"
                 and any(term["canonical_name"] == "favorite_editor" for term in boot_after["vocabulary"]["terms"]),
                 "vocabulary persisted after restart",
+            )
+            persisted_workspaces = client.get(
+                "/api/workspaces", params={"include_inactive": True}
+            ).json()["bindings"]
+            mcp_binding = next(
+                item for item in persisted_workspaces
+                if item["workspace_key"] == workspace_mcp.casefold()
+            )
+            check(
+                mcp_binding["active"] is True and mcp_binding["domain"] == "e2e-mcp",
+                "workspace binding persisted after restart",
             )
             check(
                 boot_after["global_instructions"]["version"] == 2

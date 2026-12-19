@@ -13,11 +13,11 @@ pmemory.app (FastAPI)
   ├─ 限流：进程内按 (scope, key_id / 来源 IP) 滑动窗口
   ├─ 审计：所有写操作与 HTTP 错误写入 audit_log
   ├─ REST 路由 + 静态管理台 admin.html
-  └─ pmemory.mcp（19 个工具、工具调用权限映射）
+  └─ pmemory.mcp（21 个工具、工具调用权限映射）
         ▼
 pmemory.service (MemoryService)
   ├─ bootstrap / first_read
-  ├─ merge / archive
+  ├─ merge / archive / consolidate / evolve / maintenance
   ├─ 加密备份、校验、在线恢复
   └─ 业务规则编排
         ▼
@@ -40,10 +40,12 @@ data/pmemory.sqlite3
 | `pmemory/security.py` | API Key 签发/认证/撤销/轮换、Fernet 备份加解密 |
 | `pmemory/store.py` | SQLite schema、连接池（线程本地 + generation）、CRUD、版本、来源、冲突、客户端、审计、FTS、统计 |
 | `pmemory/instructions.py` | DB 托管指令文档的默认种子与 `{{client_id}}` 渲染 |
-| `pmemory/service.py` | bootstrap 默认加载（compact_index + global_instructions）、首次读取、合并、归档、加密备份/恢复/校验 |
+| `pmemory/service.py` | 有界 bootstrap、首次读取、合并、归档、周期自我维护、加密备份/恢复/校验 |
+| `pmemory/scope.py` | 统一解析 `bound` / `explicit` / `unbound` / `unscoped` 四态工作区作用域 |
+| `pmemory/workspace_paths.py` | 绝对路径规范化、Windows 大小写/边界处理、最长前缀匹配与工作区请求头编码 |
 | `pmemory/app.py` | FastAPI 应用工厂、中间件、REST 路由、MCP HTTP 端点、管理台 |
-| `pmemory/mcp.py` | MCP JSON-RPC `initialize` / `ping` / `tools/list` / `tools/call` 与 19 个工具实现 |
-| `pmemory/mcp_stdio.py` | 标准输入输出 JSON-RPC ↔ HTTP 桥接，Key 只从环境变量/参数读取 |
+| `pmemory/mcp.py` | MCP JSON-RPC `initialize` / `ping` / `tools/list` / `tools/call` 与 21 个工具实现 |
+| `pmemory/mcp_stdio.py` | 标准输入输出 JSON-RPC ↔ HTTP 桥接，自动上报工作区；Key 只从环境变量/参数读取 |
 | `pmemory/server.py` | `python -m pmemory.server` 入口，可选 uvicorn TLS |
 | `pmemory/cli.py` | init、key issue/revoke/rotate/list、backup create/verify/restore、instruction list/show/set/history、doctor、reindex |
 | `pmemory/static/admin.html` | 无外部依赖的单页管理台，Key 只保存在页面内存 |
@@ -52,21 +54,23 @@ data/pmemory.sqlite3
 
 ### memories（当前状态）
 
-核心字段：`memory_id`（`mem_` + UUID hex）、`entity`、`category`、`key`、`value`、`value_norm`、`type`、`status`、`confidence`、`importance`、`created_at`、`updated_at`、`valid_from`、`valid_until`、`source_ids`（JSON 数组）、`detail_ref`、`tags`（JSON 数组，写入时归一化）、`version`、`checksum`（快照 canonical JSON 的 SHA-256）、`compact_text`、`detail_json`、`search_text`。
+核心字段：`memory_id`（`mem_` + UUID hex）、`entity`、`category`、`key`、`value`、`value_norm`、`type`、`status`、`confidence`、`importance`（有效值）、`importance_base`（人工/基础值）、`auto_delta`（有界自动增量）、`hit_count`、`reinforced_hits`、`last_used_at`、`importance_updated_at`、`created_at`、`updated_at`、`valid_from`、`valid_until`、`source_ids`、`detail_ref`、`tags`、`version`、`checksum`、`compact_text`、`detail_json`、`search_text`。
 
-索引：`type`、`status`、`category`、`updated_at`、`entity`。
+索引：`type`、`status`、`category`、`updated_at`、`entity`、`domain`、`importance(status, importance DESC, updated_at DESC)`、`last_used_at`。
 
 ### versions（不可变历史）
 
 每次状态变化插入一行：`version_id`、`memory_id`、`version`、`event`、`reason`、`snapshot`（完整记忆快照 JSON，含 detail/source_ids/tags/时间）、`snapshot_sha256`、`created_at`、`actor_id`（执行 Key）、`client_id`。`UNIQUE(memory_id, version)`。
 
-事件类型：`ADD`、`UPDATE`、`APPEND`（任务收尾日志追加）、`MERGE_SOURCE`（重复候选合并来源）、`MERGE`（管理员合并主记忆）、`CONFLICT_ACCEPT`、`RESTORE`、`RECLASSIFY`、`BATCH_UPDATE`、`DELETE`。
+事件类型：`ADD`、`UPDATE`、`SUPERSEDE`（更强候选或显式替代）、`APPEND`（任务收尾日志追加）、`MERGE_SOURCE`、`MERGE`（主记忆合并）、`CONFLICT_ACCEPT`、`RESTORE`、`RECLASSIFY`、`BATCH_UPDATE`、`DELETE`。周期 importance 演化写审计汇总而不为每次微调制造版本噪音。
 
 `restore_version` 会读取指定版本快照，将 `value/detail/status/confidence/tags/source_ids` 写回并生成一个新的版本（事件 `RESTORE`），不会删除中间历史。
 
 ### sources（原始证据归档）
 
-`source_id`、`kind`（`conversation`/`message`/`document`/`manual`/`import`）、`title`、`client_id`、`actor_id`、`captured_at`、`redacted`、`content`、`content_sha256`、`metadata`。仅追加，无更新接口；只有管理员显式 `hard=true&purge_sources=true` 时才可能清理不再被任何记忆、版本或冲突引用的来源。
+`source_id`、`domain`（可空）、`kind`（`conversation`/`message`/`document`/`manual`/`import`）、`title`、`client_id`、`actor_id`、`captured_at`、`redacted`、`content`、`content_sha256`、`metadata`。仅追加，无更新接口；只有管理员显式 `hard=true&purge_sources=true` 时才可能清理不再被任何记忆、版本或冲突引用的来源。
+
+新来源的写入请求可用 `domain` 或 `workspace` 解析目标业务域，落库时只持久化解析后的 `domain`，不另存工作区路径。schema 4 升级为旧表无损增加可空 `domain` 列：仅被单一业务域记忆引用的旧来源自动回填该域；被多个域引用的历史混合来源和孤立来源保持 `NULL`。记忆重新归类会在同一事务重算其关联来源：仅被单一域引用时归属该域，仍被多域引用或无引用时保持 `NULL`。作用域读取与引用校验会拒绝其他域来源：显式 `domain` 必须可见；旧 `NULL` 来源只有被当前可见域记忆引用时才可见，混合或孤立来源不会向已绑定域暴露。
 
 ### conflicts（待确认变更）
 
@@ -84,12 +88,16 @@ data/pmemory.sqlite3
 
 ### meta / FTS5
 
-- `meta`：`schema_version=2`、`memory_protocol_version=1.1`、`system_name`、`initialized_at`、`vocabulary_version`。
+- `meta`：`schema_version=4`、`memory_protocol_version=1.3`、`system_name`、`initialized_at`、`vocabulary_version`、`maintenance_last_run`、`maintenance_last_report`。
 - `memory_fts`：`fts5(search_text, content='memories', content_rowid='rowid', tokenize="unicode61 remove_diacritics 2")`；`memories_ai`/`memories_ad`/`memories_au` 三个触发器与主表写操作在同一事务中同步更新。
 
 ### instruction_docs / instruction_doc_versions（DB 托管指令文档）
 
 `instruction_docs` 保存当前规范正文：`doc_key`、`title`、`format`、`content`、`version`、`checksum`、`created_at`、`updated_at`、`updated_by`、`updated_client`。`instruction_doc_versions` 以 `(doc_key, version)` 保存每次创建/修改的完整快照、修改原因与操作者。初始化时自动种入 `global-memory`、`client-onboarding`、`vocabulary-guide`、`memory-migration`、`correction-guide`，不覆盖已有文档；服务端读取时把 `{{client_id}}` 渲染为当前客户端。
+
+### workspace_bindings（工作区 → 业务域）
+
+`workspace_key`（规范化绝对路径，Windows 小写归一，主键）、`workspace_path`、`domain_id`、`active`、`created_at`、`updated_at`、`created_by`、`updated_by`。匹配按完整目录边界和最长前缀；`general` 不可作为绑定域，解绑保留停用记录并写审计。
 
 ## 3. 中文关键词检索
 
@@ -105,14 +113,14 @@ SQLite 默认 `unicode61` 不会切分中文词，因此 P-Memory 在写入 `sea
 
 ## 4. 候选记忆处理流程
 
-`add_candidate` 的输入：`entity`、`category`、`key`、`value`、`type`（默认 `INFERENCE`）、`detail`、`source_ids`、`tags`、`confidence`、`reason`。
+`add_candidate` 的输入：`domain`、`entity`、`category`、`key`、`value`、`type`（默认 `INFERENCE`）、`detail`、`source_ids`、`tags`、`confidence`、可选 `importance`/`supersedes`、`reason`。
 
 1. 校验必填字段、分类、类型、置信度、来源是否存在；若 `type=FACT` 且 `confidence<0.95`，降级为 `INFERENCE`。
 2. 将候选摘要写入一条 `message` 来源（`metadata.candidate=true`），并与调用方提供的 `source_ids` 合并去重。
 3. 标准收尾日志身份 `task / EVENTS / task_closeout_log` 走原生追加：首次 `ADD`，后续把条目追加到 `detail.entries` 并生成 `APPEND` 版本，跳过普通同 key 冲突判定；`type` 固定为 `INFERENCE` 且自动补 `日志` tag。各 ACTIVE 域和新激活域自动预置这三个核心词条。
 4. 其他候选查找同 `entity`（忽略大小写）、同 `category`、同 `key`（忽略大小写）的 `ACTIVE` 记忆：
    - 若存在归一化 value 相同者：合并新来源、标签，并用候选 detail 补齐现有 detail 缺失字段（现有字段优先）；调用 `update_memory(event="MERGE_SOURCE")` 生成新版本，返回 `candidate_status=DUPLICATE_MERGED`。
-   - 若存在但 value 不同：不覆盖原记忆，创建 `OPEN` 冲突，返回 `candidate_status=CONFLICT_CREATED`、`memory_id`（原记忆）、`source_id`、`conflict`。
+   - 若存在但 value 不同：type 等级更高（`UNKNOWN < INFERENCE < GOAL < PREFERENCE=FACT`），或同等级且 confidence 不低于旧值，或 `supersedes` 明确指向该 ACTIVE 记忆时，生成 `SUPERSEDE` 新版本并返回 `AUTO_UPDATED`；否则保留原值并创建 `OPEN` 冲突，返回 `CONFLICT_CREATED`。
    - 若不存在：创建新记忆（`ADD`），返回 `candidate_status=CREATED`。
 
 ## 5. 并发与连接生命周期
@@ -135,7 +143,7 @@ SQLite 默认 `unicode61` 不会切分中文词，因此 P-Memory 在写入 `sea
 备份文件 `backups/pmemory-<UTC时间戳>.sqlite3.enc` 是 Fernet 密文，解密后为 canonical JSON：
 
 ```json
-{"manifest": {"format":"pmemory-backup","format_version":1,"created_at":"...","system_version":"0.2.3","schema_version":"2","database_filename":"...","database_sha256":"...","include_secrets":false,"credentials_included":false,"encrypted_file":"...","encrypted_sha256":"..."}, "database": "<SQLite 文件字节的 hex>"}
+{"manifest": {"format":"pmemory-backup","format_version":1,"created_at":"...","system_version":"0.4.0","schema_version":"4","database_filename":"...","database_sha256":"...","include_secrets":false,"credentials_included":false,"encrypted_file":"...","encrypted_sha256":"..."}, "database": "<SQLite 文件字节的 hex>"}
 ```
 
 旁边 `.manifest.json` 保存明文清单（含数据库 SHA-256、密文 SHA-256）。备份不包含 `.secrets/issued-keys.json` 与 `.secrets/backup.key`。默认保留最近 30 份（`PMEMORY_BACKUP_RETENTION`）。
@@ -165,3 +173,19 @@ SQLite 默认 `unicode61` 不会切分中文词，因此 P-Memory 在写入 `sea
 
 - 权限策略固定为“受信任本机 AI 默认最高权限，只有外部分享才降权”；`shared-ai` 自动签发为 `admin`。
 - 已有有效低权限 `shared-ai` 会被自动轮换为 admin，更新 Codex/DSH 凭据并撤销旧低权限 Key；`admin` 与 `android-readonly` 不受影响。
+
+## 11. v0.3.0 有界上下文与周期自我维护（schema 3 / protocol 1.2）
+
+- **有界上下文**：`bootstrap` 默认总预算 `PMEMORY_BOOTSTRAP_MAX_BYTES=65536`。`vocabulary` 使用只含选词字段的紧凑清单（默认上限 16000 字节，定义/示例省略，可截断并带 guidance）；`compact_index` 使用精简字段和字节预算（默认 8000 字节、最多 100 条），按 `importance DESC, updated_at DESC` 选入。响应带 `context_budget`，完整词表和更深记忆通过显式按需接口加载。全局规则不再重复携带 template 副本。
+- **自动升版**：同一 `domain + entity + category + key` 的候选值不同时，按 `UNKNOWN(0) < INFERENCE(1) < GOAL(2) < PREFERENCE=FACT(3)` 比较；等级更高，或同等级且 confidence 不低于旧值，或显式 `supersedes` 指向该 ACTIVE 记忆，生成 `SUPERSEDE` 版本并返回 `AUTO_UPDATED`；更弱/不可比的分歧仍进入冲突队列。
+- **自动合并**：`consolidate` 只在知识类目内按领域/类目/type 等级分组，先识别归一化后完全重复的值，再用字符 bigram Jaccard（默认 `0.86`）识别足够长的近似重复；短值和运行状态/日志不自动合并。主记忆按 confidence/importance/hit_count/来源数择优，吸收来源与标签并累积 `detail.merged_from`，重复记忆归档且保留完整历史。
+- **有界进化**：REST/MCP 的外部 `memory_search` 命中与 `memory_get`/详情读取记录 `hit_count`、`reinforced_hits`、`last_used_at`，内部管理读取不自动计分。每次周期将命中转为至多 +0.10 的自动增量（累计上限 +0.15）；长期未用至少 30 天后按周缓慢回落自动增量（下限 -0.12），不改变人工设定的 `importance_base`。
+- **周期循环**：FastAPI lifespan 启动守护线程，默认每 6 小时执行 `consolidate(apply) → evolve(apply) → audit`，可用 `PMEMORY_MAINTENANCE_ENABLED` / `PMEMORY_MAINTENANCE_INTERVAL_SECONDS` 配置；服务启动时若上次运行已逾期会立即补跑，异常按退避重试，退出时通过 Event 优雅停止。`maintenance_last_run` / `maintenance_last_report` 存于 `meta`。
+- **统一入口**：REST `GET /api/maintenance/status`、`POST /api/maintenance/{run|consolidate|evolve}`；MCP `memory_maintenance(action=status|consolidate|evolve|run,dry_run,threshold)`；CLI `pmemory maintenance status|run|consolidate|evolve [--apply]`。手动写操作默认 dry-run；调度器与 `--apply` 才落库。
+
+## 12. v0.4.0 工作区自动作用域（schema 4 / protocol 1.3）
+
+- `mcp_stdio` 默认将真实 cwd（或 `--workspace`/`PMEMORY_WORKSPACE`）以 URL 编码写入 `X-P-Memory-Workspace`；单次工具 `workspace` 覆盖请求头。路径按 Windows 大小写、分隔符与目录边界规范化后做最长前缀匹配。
+- `bound`：只读写绑定业务域 + `general`，省略域写绑定域；`explicit`：显式域兼容覆盖；`unbound`：仅显式 `general` 可访问，业务读写返回 `WORKSPACE_UNBOUND`；`unscoped`：只读兼容全库，任何写入必须显式提供工作区或域，否则 `DOMAIN_SCOPE_REQUIRED`。隐式写 `general` 在 REST 与 MCP 边界统一拦截。
+- `memory_bind_workspace` 与 `/api/workspaces/*` 支持管理员绑定已有域或自动建域并绑定；自动补齐收尾日志核心词条，改绑需 `force=true`，所有绑定/解绑写审计。记忆、词条、来源、冲突、批量、重新归类与维护均按同一作用域过滤，`evolve` 也只扫描当前可见域。
+- schema 升级通过 `CREATE TABLE IF NOT EXISTS` 无损增加 `workspace_bindings`，旧库自动把 `meta.schema_version` 升到 4；协议版本升为 1.3，MCP 工具增至 21 个，原工具名前缀不变。

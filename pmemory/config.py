@@ -42,6 +42,13 @@ def _env_optional(name: str) -> str | None:
     return raw.strip()
 
 
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() not in {"0", "false", "no", "off"}
+
+
 @dataclass(frozen=True)
 class Settings:
     root: Path
@@ -63,6 +70,11 @@ class Settings:
     tls_certfile: str | None
     tls_keyfile: str | None
     library_name: str
+    bootstrap_max_bytes: int
+    vocabulary_max_bytes: int
+    compact_index_max_bytes: int
+    maintenance_enabled: bool
+    maintenance_interval_seconds: int
 
     @property
     def db_path(self) -> Path:
@@ -114,4 +126,11 @@ class Settings:
             tls_keyfile=_env_optional("PMEMORY_TLS_KEYFILE"),
             library_name=os.environ.get("PMEMORY_LIBRARY_NAME", "Personal Memory Library").strip()
             or "Personal Memory Library",
+            bootstrap_max_bytes=_env_int("PMEMORY_BOOTSTRAP_MAX_BYTES", 65536, 16384),
+            vocabulary_max_bytes=_env_int("PMEMORY_VOCABULARY_MAX_BYTES", 16000, 2048),
+            compact_index_max_bytes=_env_int("PMEMORY_COMPACT_INDEX_MAX_BYTES", 8000, 1024),
+            maintenance_enabled=_env_bool("PMEMORY_MAINTENANCE_ENABLED", True),
+            maintenance_interval_seconds=_env_int(
+                "PMEMORY_MAINTENANCE_INTERVAL_SECONDS", 6 * 60 * 60, 60
+            ),
         )

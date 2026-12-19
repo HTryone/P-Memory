@@ -52,6 +52,11 @@ icacls .secrets /remove "DESKTOP-4DC7V5C\CodexSandboxOffline" /T
 | `PMEMORY_RATE_WINDOW_SECONDS` | `60` | 限流窗口（秒） |
 | `PMEMORY_MAX_BODY_BYTES` | `4194304`（4 MiB） | 请求体上限 |
 | `PMEMORY_BACKUP_RETENTION` | `30` | 加密备份保留份数（超出自动删除最旧备份及清单） |
+| `PMEMORY_BOOTSTRAP_MAX_BYTES` | `65536` | bootstrap 总响应目标上限；超出时先压缩词表/索引预算并如实标记 |
+| `PMEMORY_VOCABULARY_MAX_BYTES` | `16000` | bootstrap 紧凑词表标准名的字节预算 |
+| `PMEMORY_COMPACT_INDEX_MAX_BYTES` | `8000` | bootstrap 精简记忆索引的字节预算 |
+| `PMEMORY_MAINTENANCE_ENABLED` | `true` | 是否启用后台周期自我维护 |
+| `PMEMORY_MAINTENANCE_INTERVAL_SECONDS` | `21600` | 维护周期（秒），默认 6 小时，最小 60 |
 | `PMEMORY_TLS_CERTFILE` | 空 | TLS 证书路径；必须与 `PMEMORY_TLS_KEYFILE` 同时设置 |
 | `PMEMORY_TLS_KEYFILE` | 空 | TLS 私钥路径 |
 
@@ -148,7 +153,7 @@ python scripts\verify-e2e.py
 
 ## 8. v0.2.0 升级与客户端接入
 
-- 升级顺序：代码仓库测试通过 → 备份当前生产库（`scripts\backup.ps1` 或管理台“创建加密备份”）→ 同步代码/静态文件/文档 → 重启服务（`scripts\stop-server.ps1`、`scripts\start-server.ps1`）→ 检查 `/healthz`、`/api/health`（`schema_version=2`、`fts5=ok`、`vocabulary_version`）→ 运行 `python scripts\verify-client.py --client <name>` 做只读接入验收。
+- 升级顺序：代码仓库测试通过 → 备份当前生产库（`scripts\backup.ps1` 或管理台“创建加密备份”）→ 同步代码/静态文件/文档 → 重启服务（`scripts\stop-server.ps1`、`scripts\start-server.ps1`）→ 检查 `/healthz`、`/api/health`（当前 `schema_version=4`、`fts5=ok`、`vocabulary_version`）→ 运行 `python scripts\verify-client.py --client <name>` 做只读接入验收。
 - 旧库启动自动迁移：`memories` 增加 `domain` 列；新建词表表；现有记忆的 `entity/key/tags` 自动回填为 `general` 域的 ACTIVE 词条，不改变原记忆内容/来源/版本。
 - 新客户端接入：用户只需第一次说“接入 P-Memory”。AI 执行 bootstrap 后运行 `global_rules_sync.command`；脚本自动定位 Codex/DSH/Claude，未知客户端用 `--target`，缺 Key 或 `shared-ai` 为低权限时用 `--provision-key` 在本机内部创建/升级唯一的共享 `shared-ai` admin Key，并同步 Codex/DSH 凭据、撤销旧分散或低权限 AI Key。服务启动脚本同时运行 `--sync-known --provision-key`，自动创建缺失托管块并在旧 Key 失效时内部替换且不打印明文。托管块写入后即永久默认，后续新会话无需用户重复提醒。
 - 权限选择：受信任本机 AI 默认 `admin`；只有分享给外部人员或设备时才按需降权（只读→`read`，只写候选→`write_candidate`，等）。
@@ -176,3 +181,21 @@ python scripts\verify-e2e.py
 - `--provision-key` 默认签发 `admin`；检测到现有受管 `shared-ai` 只有低权限时自动升级、同步 Codex/DSH 凭据并撤销旧低权限 Key，`admin` 与 `android-readonly` 保留。
 - `verify-client.py --require-shared-key` 现在强制验证 `shared-ai` 具有 `admin`，防止低权限配置再次通过验收。
 - 验收：`/healthz` 为 `0.2.3`；`shared-ai` 的 `scopes` 为 `admin`；Codex/DSH 实际凭据均指向该 admin Key；旧低权限 `shared-ai` 已撤销。
+
+## 12. v0.3.0 有界上下文与周期自我维护
+
+- 先开发验证：`python scripts\run-tests.py`（17 组）与 `python scripts\verify-e2e.py` 全部通过；再创建并校验生产加密备份，部署前只做本机文件同步，用户数据只在生产服务启动迁移后变更。
+- 启动迁移：`MemoryStore.initialize()` 为旧库补 `importance_base`、`auto_delta`、`hit_count`、`reinforced_hits`、`last_used_at`、`importance_updated_at` 并回填基础值；`schema_version=3`、`memory_protocol_version=1.2`、程序版本 `0.3.0`。已有记忆和版本不重写。
+- 生产升级顺序：备份 → 同步 `pmemory/`、`scripts/`、`tests/`、`docs/`、README → 用 CLI 更新 DB 托管规范 → 重启服务 → 校验 healthz/health/schema/版本 → 运行 `verify-client.py` 与 `install-client-instructions.py --self-update`。本版会把 `global-memory` 等 DB 指令同步到新正文并提升 `onboarding.version=1.4`。
+- 上下文验收：带 Key 请求 `/api/bootstrap`，检查响应字节不超过 `PMEMORY_BOOTSTRAP_MAX_BYTES`（默认 65536）、`vocabulary.details_omitted=true`、`vocabulary.terms_truncated` 与 `compact_index_truncated` 按实际如实返回、`context_budget.enforced=true`；完整词表仍由 `/api/vocabulary` 提供，不能把“上下文有界”误判成词表或记忆被删除。
+- 数据整理：归档型知识设 `importance=0.3–0.4`（`PUT /api/memories/{id}` 或批处理 patch）；当前规则/活跃状态保持 `0.6–0.8`。上线后手动执行一次 `POST /api/maintenance/run {"dry_run": false}` 或 `python -m pmemory.cli maintenance run --apply`，随后用 `GET /api/maintenance/status` 检查周期报告；默认每 6 小时自动重复，停机重启若已逾期会补跑。
+- 运维观测：`/api/health` 的状态与版本、`/api/maintenance/status` 的 `last_run/last_report`、`logs/pmemory.log` 的维护完成/失败记录；进程退出时调度线程用 Event 优雅停止。手动 dry-run 不写 `maintenance_last_run`。
+
+## 13. v0.4.0 工作区自动作用域
+
+1. 在开发目录运行 `python scripts\run-tests.py` 与 `python scripts\verify-e2e.py`，全部通过后再部署；生产迁移前创建并校验加密备份。
+2. 停止服务并同步 `pmemory/`、`scripts/`、`tests/`、`docs/`、`README.md`；`MemoryStore.initialize()` 会用 `CREATE TABLE IF NOT EXISTS` 无损增加 `workspace_bindings`，将 `schema_version` 升到 4、协议升到 1.3、程序版本升到 0.4.0，不重写既有记忆/版本。
+3. 启动前预置已知工作区映射，避免首批会话落入 `unbound`：`D:\P-Memory` 与 `D:\perca\pmemory -> pmemory`，`D:\perca\subsapi -> subsapi`，`D:\perca\S\3hub` 与 `D:\perca\S\wujiecloud-user -> controlhub`，`D:\perca\S\SSS -> infra`（`CNIX-GZ1` 可更具体映射 `relay`），`D:\perca\S\DSH -> dsh`，`D:\AI\typoraj -> typoraj`，`D:\newsky\sy -> openlist`，`D:\Tool\idmtools -> idm`。子目录按最长前缀优先；`general` 禁止绑定。禁止为 `D:\perca\S` 这类宽泛父目录设置兜底绑定，否则会吞并未来尚未登记的新业务；未知目录保持 `unbound`，由 `memory_bind_workspace` 显式建域或绑定。
+4. 对 `general` 中项目专属旧记忆先 dry-run 列目标域与 memory_id，再走版本化 `memory_reclassify` 迁移（保留旧分类/版本/来源）；历史混合收尾日志与跨业务保护规则不硬搬。`openlist`、`idm`、`typoraj`、`dsh` 缺失时由绑定流程创建并自动生成收尾词条。
+5. 种子不会覆盖生产库已有 `instruction_docs`：必须显式把更新后的 `global-memory`、`client-onboarding`、`vocabulary-guide`、`memory-migration`、`correction-guide` 写入 DB，再重启并刷新本机客户端托管块。
+6. 验收：`/healthz` 为 `0.4.0`；`/api/health` 为 `schema_version=4`、`fts5=ok`；bootstrap 为协议 `1.3`、`onboarding.version=1.5`、21 个工具；检查 `/api/workspaces`、bound 读取范围、`unbound`/`unscoped` 写入拒绝、显式 `general` 跨业务写入、跨域 403、原 MCP 工具前缀不变，并运行只读 `verify-client.py --require-shared-key`。生产验收不写合成测试记忆。

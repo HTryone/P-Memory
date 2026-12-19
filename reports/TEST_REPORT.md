@@ -1,4 +1,4 @@
-# P-Memory 测试报告（v0.2.0）
+# P-Memory 测试报告（截至 v0.4.0）
 
 测试日期：2026-12-19（Windows 本机）
 
@@ -6,7 +6,7 @@
 
 | 项目 | 实际值 |
 | --- | --- |
-| 服务版本 | P-Memory `0.2.0`，数据库 schema `2`，协议 `1.1`，MCP `2025-06-18` |
+| 服务版本 | 历史基线 P-Memory `0.2.0`；当前 `0.4.0`（schema `4`，协议 `1.3`，MCP `2025-06-18`） |
 | Python / SQLite | Python 3.14，SQLite 3.50+（FTS5 可用） |
 | 运行方式 | Windows 本机独立进程，无 Docker / WSL / 本地 LLM / 向量库 |
 | 测试隔离 | 自动化与 E2E 均使用临时数据目录，未向生产库写入测试记忆 |
@@ -59,3 +59,43 @@
 - `verify-client.py --client generic-ai`：全部 PASS（管理员 Key 权限字段正常）。
 - 管理台 `/` 已包含“指令文档（记忆库自动下发）”面板。
 - Codex 全局规则 `C:\Users\Htryone\.codex\AGENTS.md` 已写入 `global-memory v1` 托管块（实际全局正文 1718 字符），开局即加载全局内容。
+
+## v0.3.0 增量验证（2026-12-19）
+
+### 隔离测试
+
+- `python scripts\run-tests.py`：**TOTAL 17 PASSED 17 FAILED 0**。
+- `python scripts\verify-e2e.py`：**E2E PASS**。
+- 新增覆盖：有界 bootstrap 上下文、候选自动替代与 importance 更新、自合并与有界 importance 演化、周期维护与 MCP 维护入口。
+
+### 生产升级后只读验收
+
+- `/healthz`：`status=ok`、`version=0.3.0`；`/api/health`：`schema_version=3`、`healthy`、`fts5=ok`、152 条 ACTIVE 记忆。
+- 真实 `/api/bootstrap`：HTTP 响应 `64218` 字节，`context_budget.enforced=true`，总上限 `65536` 字节。
+- 紧凑词表：返回 `159` 个标准名，`15917 / 16000` 字节，`terms_truncated=true`、`details_omitted=true`；完整定义按需加载。
+- 默认紧凑索引：`20` 条，`7767 / 8000` 字节；AIRAg 历史归档和收尾日志占用 `0` 条，仍可检索。
+- 周期维护：`enabled=true`、`interval_seconds=21600`；首轮 `consolidate` 合并 `0` 条、`evolve` 调整 `0` 条，报告与 `last_run` 已持久化。
+- 5 份托管规范已升级为：`global-memory v6`、`client-onboarding v6`、`vocabulary-guide v4`、`memory-migration v6`、`correction-guide v2`。
+- `verify-client.py --client codex-desktop --require-shared-key` 与 `--client generic-ai --require-shared-key`：全部 PASS；bootstrap 报告 `version=0.3.0`、`protocol=1.2`、`schema=3`、`tools=20`。
+- Codex、DSH、Claude 三端托管规则均已确认写入 `global-memory v6`。
+
+## v0.4.0 增量验证（2026-12-19）
+
+### 隔离测试
+
+- `python scripts\run-tests.py`：**TOTAL 19 PASSED 19 FAILED 0**。
+- `python scripts\verify-e2e.py`：**E2E PASS**。
+- `python -m compileall -q pmemory scripts tests`：通过。
+- 新增覆盖：Windows/UNC/中文路径规范化与边界、最长前缀匹配、`bound|explicit|unbound|unscoped` 四态作用域、未绑定阻断、自动建域与绑定、改绑/解绑、跨域合并与替代拒绝、来源作用域隔离、重新归类时来源域事务内重算、共享来源回落 `NULL`、工作区维护范围、MCP stdio cwd 自动上报与单次 `workspace` 覆盖。
+
+### 生产升级
+
+- 升级前加密备份：`backups\pmemory-2026-12-19T03-38-28-306Z.sqlite3.enc`，`verify-backup.ps1` 返回 `valid=true`、`integrity=ok`；升级前代码快照：`backups\code-before-v0.4.0-20261219-113903.zip`。
+- 所有生产改动经停服、同步、数据库迁移后再启动；未覆盖或提交 `.git`、`.secrets/`、`data/`、`backups/`、`logs/`、`run/`。
+- `/healthz`：`status=ok`、`version=0.4.0`；`/api/health`：`schema_version=4`、`fts5=ok`；ACTIVE 记忆 `164`、来源 `312`，升级前后总数不变。
+- 预置 `11` 个精确工作区映射、`10` 个业务域；`D:\perca\S\SSS\CNIX-GZ1 -> relay` 正确覆盖父级 `D:\perca\S\SSS -> infra`，未知子目录 `D:\perca\S\tmp` 保持 `unbound`，没有宽泛父目录兜底绑定。
+- 迁移 `6` 条混入记忆：`general -> typoraj` 1 条、`general -> idm` 2 条、`general -> openlist` 1 条、`pmemory -> dsh` 1 条、`controlhub -> general` 1 条；全部保留 `RECLASSIFY` 版本历史，`general` ACTIVE 数量由 93 降到 90，四个已迁出 key 在 `general` 的残留为 `0`。
+- 重新归类同步更新 10 条目标专属来源；跨 dsh 与 general 的共享来源继续为 `NULL`，来源总数仍为 `312`、`NULL` 混合来源为 `1`。24 项只读 REST 验收全部通过，覆盖目标域可读、跨域 403、迁移历史与来源隔离。
+- 5 份 DB 托管规范已更新：`global-memory v7`、`client-onboarding v7`、`vocabulary-guide v5`、`memory-migration v7`、`correction-guide v3`；Codex/DSH/Claude 全局托管块自动同步成功。
+- 真实 bootstrap：协议 `1.3`、`onboarding.version=1.5`、工具 `21`；绑定工作区响应 `65,337` 字节，低于 `65,536` 字节上限；`compact_index=11`，默认全局正文为 `global-memory v7`。
+- `verify-client.py --client codex-desktop --require-shared-key` 与 `--client generic-ai --require-shared-key` 均全部 PASS；脚本为只读验收，生产库未写入合成测试记忆。
