@@ -3,7 +3,7 @@
 ## 1. 总体结构
 
 ```text
-AI 客户端 / 管理台 / 脚本
+AI 客户端 / 脚本
         │  REST (Bearer / X-API-Key)
         │  MCP JSON-RPC over HTTP (/mcp, /mcp/messages)
         │  MCP stdio 桥接 (python -m pmemory.mcp_stdio)
@@ -12,8 +12,8 @@ pmemory.app (FastAPI)
   ├─ 认证：KeyManager（SHA-256 哈希存储、scope、撤销、last_used_at）
   ├─ 限流：进程内按 (scope, key_id / 来源 IP) 滑动窗口
   ├─ 审计：所有写操作与 HTTP 错误写入 audit_log
-  ├─ REST 路由 + 静态管理台 admin.html
-  └─ pmemory.mcp（21 个工具、工具调用权限映射）
+  ├─ REST API（不提供管理后台）
+  └─ pmemory.mcp（23 个工具、工具调用权限映射）
         ▼
 pmemory.service (MemoryService)
   ├─ bootstrap / first_read
@@ -43,12 +43,11 @@ data/pmemory.sqlite3
 | `pmemory/service.py` | 有界 bootstrap、首次读取、合并、归档、周期自我维护、加密备份/恢复/校验 |
 | `pmemory/scope.py` | 统一解析 `bound` / `explicit` / `unbound` / `unscoped` 四态工作区作用域 |
 | `pmemory/workspace_paths.py` | 绝对路径规范化、Windows 大小写/边界处理、最长前缀匹配与工作区请求头编码 |
-| `pmemory/app.py` | FastAPI 应用工厂、中间件、REST 路由、MCP HTTP 端点、管理台 |
-| `pmemory/mcp.py` | MCP JSON-RPC `initialize` / `ping` / `tools/list` / `tools/call` 与 21 个工具实现 |
+| `pmemory/app.py` | FastAPI 应用工厂、中间件、REST 路由、MCP HTTP 端点 |
+| `pmemory/mcp.py` | MCP JSON-RPC `initialize` / `ping` / `tools/list` / `tools/call` 与 23 个工具实现 |
 | `pmemory/mcp_stdio.py` | 标准输入输出 JSON-RPC ↔ HTTP 桥接，自动上报工作区；Key 只从环境变量/参数读取 |
 | `pmemory/server.py` | `python -m pmemory.server` 入口，可选 uvicorn TLS |
 | `pmemory/cli.py` | init、key issue/revoke/rotate/list、backup create/verify/restore、instruction list/show/set/history、doctor、reindex |
-| `pmemory/static/admin.html` | 无外部依赖的单页管理台，Key 只保存在页面内存 |
 
 ## 2. SQLite 数据模型
 
@@ -86,9 +85,13 @@ data/pmemory.sqlite3
 
 `audit_id` 自增、`created_at`、`actor_id`、`client_id`、`action`、`resource_type`、`resource_id`、`result`、`status_code`、`detail` JSON。覆盖来源创建、候选新增、更新、合并、归档、恢复、删除、冲突创建/裁决、索引重建、Key 签发/撤销、备份恢复及 HTTP 错误。
 
+### closeout_entries（独立收尾日志条目）
+
+`entry_id`（主键）、`memory_id`、`domain`、`entry_index`、`logged_at`、`value`、`detail_json`、`type`、`client_id`、`source_id`、`workspace_path`、`workspace_key`、`log_version`、`created_at`。`(memory_id, entry_index)` 唯一；保留 `task_closeout_log` 聚合记忆与 `detail.entries` 兼容形态，同时让每条任务历史独立可查。初始化时把旧 `detail.entries` 幂等回填到本表，新的追加在各自原生写入后落一条独立记录。`domain` 记录写入时归属，后续记忆重新归类不会改写历史任务条目。
+
 ### meta / FTS5
 
-- `meta`：`schema_version=4`、`memory_protocol_version=1.3`、`system_name`、`initialized_at`、`vocabulary_version`、`maintenance_last_run`、`maintenance_last_report`。
+- `meta`：`schema_version=5`、`memory_protocol_version=1.4`、`system_name`、`initialized_at`、`vocabulary_version`、`maintenance_last_run`、`maintenance_last_report`。
 - `memory_fts`：`fts5(search_text, content='memories', content_rowid='rowid', tokenize="unicode61 remove_diacritics 2")`；`memories_ai`/`memories_ad`/`memories_au` 三个触发器与主表写操作在同一事务中同步更新。
 
 ### instruction_docs / instruction_doc_versions（DB 托管指令文档）
@@ -143,7 +146,7 @@ SQLite 默认 `unicode61` 不会切分中文词，因此 P-Memory 在写入 `sea
 备份文件 `backups/pmemory-<UTC时间戳>.sqlite3.enc` 是 Fernet 密文，解密后为 canonical JSON：
 
 ```json
-{"manifest": {"format":"pmemory-backup","format_version":1,"created_at":"...","system_version":"0.4.0","schema_version":"4","database_filename":"...","database_sha256":"...","include_secrets":false,"credentials_included":false,"encrypted_file":"...","encrypted_sha256":"..."}, "database": "<SQLite 文件字节的 hex>"}
+{"manifest": {"format":"pmemory-backup","format_version":1,"created_at":"...","system_version":"0.5.1","schema_version":"5","database_filename":"...","database_sha256":"...","include_secrets":false,"credentials_included":false,"encrypted_file":"...","encrypted_sha256":"..."}, "database": "<SQLite 文件字节的 hex>"}
 ```
 
 旁边 `.manifest.json` 保存明文清单（含数据库 SHA-256、密文 SHA-256）。备份不包含 `.secrets/issued-keys.json` 与 `.secrets/backup.key`。默认保留最近 30 份（`PMEMORY_BACKUP_RETENTION`）。
@@ -189,3 +192,16 @@ SQLite 默认 `unicode61` 不会切分中文词，因此 P-Memory 在写入 `sea
 - `bound`：只读写绑定业务域 + `general`，省略域写绑定域；`explicit`：显式域兼容覆盖；`unbound`：仅显式 `general` 可访问，业务读写返回 `WORKSPACE_UNBOUND`；`unscoped`：只读兼容全库，任何写入必须显式提供工作区或域，否则 `DOMAIN_SCOPE_REQUIRED`。隐式写 `general` 在 REST 与 MCP 边界统一拦截。
 - `memory_bind_workspace` 与 `/api/workspaces/*` 支持管理员绑定已有域或自动建域并绑定；自动补齐收尾日志核心词条，改绑需 `force=true`，所有绑定/解绑写审计。记忆、词条、来源、冲突、批量、重新归类与维护均按同一作用域过滤，`evolve` 也只扫描当前可见域。
 - schema 升级通过 `CREATE TABLE IF NOT EXISTS` 无损增加 `workspace_bindings`，旧库自动把 `meta.schema_version` 升到 4；协议版本升为 1.3，MCP 工具增至 21 个，原工具名前缀不变。
+
+## 13. v0.5.0 closeout 时间线与写前作用域（schema 5 / protocol 1.4）
+
+- `closeout_entries` 把每次 `task_closeout_log` 追加保存为独立条目，保留聚合记忆、版本历史与 `detail.entries` 兼容；启动时从旧数据回填，`(memory_id, entry_index)` 防止重复。
+- `GET /api/closeouts` 与 `memory_closeout_timeline` 支持 `limit`、`before` 游标和关键词过滤。`scope=visible` 沿用工作区作用域；`scope=all` 只对 closeout 提供跨域只读时间线，要求 `admin` 并写审计，普通记忆仍按域隔离。
+- closeout 候选响应固定包含 `closeout.entry_id/domain/memory_id/entry_index/log_version/logged_at`；候选响应与 HTTP 头同时给出实际 `scope`、默认写入域和工作区绑定，减少“以为写进当前项目”的错位。
+- 新增 `GET /api/scope` / `memory_get_scope`，`vocabulary` 明确返回固定 `categories` 并说明 category 不是 dimension；`POST /api/memories/candidates` 在 OpenAPI 中使用 `CandidateRequest`，不再为空 schema。
+- schema 5 / protocol 1.4 / v0.5.0 / 23 个 MCP 工具；旧库通过 `CREATE TABLE IF NOT EXISTS` 与幂等回填升级，不重写既有记忆和版本。
+
+## 14. v0.5.1 移除管理后台
+
+- 删除静态管理台页面、`/static` 资源挂载与 `/` 页面路由；`/` 和 `/static/*` 统一返回 404。
+- MCP、REST API、CLI、权限与审计机制保持不变；运维与自动化统一走接口。

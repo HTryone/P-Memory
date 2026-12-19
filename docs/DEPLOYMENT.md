@@ -129,7 +129,7 @@ python -m pmemory.cli key rotate --key-id key_xxxxxxxxxxxxxxxx
 ```
 
 - 受信任本机 AI 客户端默认共用唯一的 `shared-ai` admin Key（最高权限），通过各自的 `PMEMORY_CLIENT_ID` / `X-Client-Id` 保留审计身份；不得自动降级为低权限。
-- 只有外部分享才单独签发低权限 Key（如只读设备 `android-readonly`）；管理台/运维脚本的 Key 单独保留。
+- 只有外部分享才单独签发低权限 Key（如只读设备 `android-readonly`）。
 - Key 签名与 scope 在服务端检查；Key 哈希文件被修改/删除会导致对应 Key 失效，需预留 `issued-keys.json` 的离线备份。
 - 建议每 90 天或怀疑泄露时 `rotate`；离职/下线设备立即 `revoke`。
 
@@ -153,12 +153,11 @@ python scripts\verify-e2e.py
 
 ## 8. v0.2.0 升级与客户端接入
 
-- 升级顺序：代码仓库测试通过 → 备份当前生产库（`scripts\backup.ps1` 或管理台“创建加密备份”）→ 同步代码/静态文件/文档 → 重启服务（`scripts\stop-server.ps1`、`scripts\start-server.ps1`）→ 检查 `/healthz`、`/api/health`（当前 `schema_version=4`、`fts5=ok`、`vocabulary_version`）→ 运行 `python scripts\verify-client.py --client <name>` 做只读接入验收。
+- 升级顺序：代码仓库测试通过 → 备份当前生产库（`scripts\backup.ps1` 或 `POST /api/backup`）→ 同步代码/文档 → 重启服务（`scripts\stop-server.ps1`、`scripts\start-server.ps1`）→ 检查 `/healthz`、`/api/health`（当前 `schema_version=5`、`fts5=ok`、`vocabulary_version`）→ 运行 `python scripts\verify-client.py --client <name>` 做只读接入验收。
 - 旧库启动自动迁移：`memories` 增加 `domain` 列；新建词表表；现有记忆的 `entity/key/tags` 自动回填为 `general` 域的 ACTIVE 词条，不改变原记忆内容/来源/版本。
 - 新客户端接入：用户只需第一次说“接入 P-Memory”。AI 执行 bootstrap 后运行 `global_rules_sync.command`；脚本自动定位 Codex/DSH/Claude，未知客户端用 `--target`，缺 Key 或 `shared-ai` 为低权限时用 `--provision-key` 在本机内部创建/升级唯一的共享 `shared-ai` admin Key，并同步 Codex/DSH 凭据、撤销旧分散或低权限 AI Key。服务启动脚本同时运行 `--sync-known --provision-key`，自动创建缺失托管块并在旧 Key 失效时内部替换且不打印明文。托管块写入后即永久默认，后续新会话无需用户重复提醒。
 - 权限选择：受信任本机 AI 默认 `admin`；只有分享给外部人员或设备时才按需降权（只读→`read`，只写候选→`write_candidate`，等）。
-- 运行规范统一存放在 DB 指令文档库：`global-memory`、`client-onboarding`、`vocabulary-guide`、`memory-migration`、`correction-guide`；用 `python -m pmemory.cli instruction list|show|set` 或管理台“指令文档”维护，`GET /api/instructions/{doc_key}` / MCP `memory_get_instruction` 读取。仓库只保留开发/部署/运维文档，不再保留重复的客户端规范长文档。
-- 管理台新增“词表与归类（Vocabulary）”与“指令文档（记忆库自动下发）”面板：查看/审核/改名/合并/弃用词条、新建业务域、提议新词、重新归类记忆，以及编辑 DB 托管规范模板。
+- 运行规范统一存放在 DB 指令文档库：`global-memory`、`client-onboarding`、`vocabulary-guide`、`memory-migration`、`correction-guide`；用 `python -m pmemory.cli instruction list|show|set` 或 `PUT /api/instructions/{doc_key}` 维护，`GET /api/instructions/{doc_key}` / MCP `memory_get_instruction` 读取。仓库只保留开发/部署/运维文档，不再保留重复的客户端规范长文档。
 - 部署后仍须遵守：先代码仓库测试成功再部署生产；生产数据变更前先备份；不向生产库写入合成测试数据。
 
 ## 9. v0.2.1 任务收尾日志升级
@@ -199,3 +198,16 @@ python scripts\verify-e2e.py
 4. 对 `general` 中项目专属旧记忆先 dry-run 列目标域与 memory_id，再走版本化 `memory_reclassify` 迁移（保留旧分类/版本/来源）；历史混合收尾日志与跨业务保护规则不硬搬。`openlist`、`idm`、`typoraj`、`dsh` 缺失时由绑定流程创建并自动生成收尾词条。
 5. 种子不会覆盖生产库已有 `instruction_docs`：必须显式把更新后的 `global-memory`、`client-onboarding`、`vocabulary-guide`、`memory-migration`、`correction-guide` 写入 DB，再重启并刷新本机客户端托管块。
 6. 验收：`/healthz` 为 `0.4.0`；`/api/health` 为 `schema_version=4`、`fts5=ok`；bootstrap 为协议 `1.3`、`onboarding.version=1.5`、21 个工具；检查 `/api/workspaces`、bound 读取范围、`unbound`/`unscoped` 写入拒绝、显式 `general` 跨业务写入、跨域 403、原 MCP 工具前缀不变，并运行只读 `verify-client.py --require-shared-key`。生产验收不写合成测试记忆。
+
+## 14. v0.5.0 closeout 历史与写前作用域
+
+1. 开发目录依次通过 `python scripts\run-tests.py`、`python scripts\verify-e2e.py`；生产迁移前必须创建并校验加密备份。
+2. 停止生产服务，同步 `pmemory/`、`scripts/`、`tests/`、`docs/`、`README.md`（不同步 `.secrets/`、`data/`、`backups/`、`logs/`、`run/`）；重启后 `MemoryStore.initialize()` 新建 `closeout_entries`，把已有 `task_closeout_log` 的 `detail.entries` 幂等回填，并升级到 `schema_version=5`、协议 `1.4`、程序版本 `0.5.0`，不重写既有记忆/版本。
+3. 保持现有工作区绑定不变；`D:\perca\S` 与 `D:\perca\S\3hub` 仍分别写入 `relay`、`controlhub`。跨域查看任务日志时使用 `GET /api/closeouts?scope=all&limit=20` 或 `memory_closeout_timeline(scope=all)`，只读且需要 admin；普通记忆仍按绑定域隔离。写前可用 `/api/scope`、`memory_get_scope` 或响应头确认实际归属。
+4. 验收：`/healthz` 为 `0.5.0`；`/api/health` 为 `schema_version=5`、`fts5=ok`；bootstrap 为协议 `1.4`、23 个工具；`/openapi.json` 中 `/api/memories/candidates` 的 requestBody 指向 `CandidateRequest` 且 category enum 完整；`/api/closeouts?scope=all` 返回独立 `domain`/`memory_id`/`entry_id`/`logged_at`；低权限 read Key 调 `scope=all` 返回 403；运行只读 `verify-client.py --require-shared-key`。生产验收不写合成测试记忆。
+
+## 15. v0.5.1 移除管理后台
+
+1. 开发目录通过 `python scripts\run-tests.py` 与 `python scripts\verify-e2e.py`；生产变更前创建并校验加密备份。
+2. 停止服务，同步代码、测试与文档；删除生产目录的 `pmemory/static/admin.html` 与空目录，并更新 DB 指令文档中过期的管理台指引。
+3. 重启服务并验收：`/healthz` 为 `0.5.1`；`/` 与 `/static/admin.html` 返回 404；`/api/health`、MCP/REST 与 `verify-client.py --require-shared-key` 正常。生产验收不写合成测试记忆。

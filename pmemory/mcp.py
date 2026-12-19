@@ -19,7 +19,7 @@ from pmemory.scope import (
 )
 from pmemory.security import Principal, VALID_SCOPES
 from pmemory.service import ONBOARDING_INSTRUCTIONS, READ_RULES, TOOLS
-from pmemory.store import normalize_domain
+from pmemory.store import CATEGORIES, MEMORY_TYPES, normalize_domain
 
 
 PROTOCOL_VERSION = "2025-06-18"
@@ -64,6 +64,11 @@ def tool_definitions() -> list[dict]:
             "required": ["domain"],
             "additionalProperties": False,
         },
+        "memory_get_scope": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        },
         "memory_search": {
             "type": "object",
             "properties": {
@@ -90,8 +95,16 @@ def tool_definitions() -> list[dict]:
             "type": "object",
             "properties": {
                 "domain": {"type": "string"},
-                "entity": {"type": "string"}, "category": {"type": "string"}, "key": {"type": "string"},
-                "value": {"type": "string"}, "type": {"type": "string"}, "detail": {"type": "object"},
+                "entity": {"type": "string"},
+                "category": {
+                    "type": "string",
+                    "enum": list(CATEGORIES),
+                    "description": "Fixed candidate/key attribute; key vocabulary must be bound to the same category.",
+                },
+                "key": {"type": "string"},
+                "value": {"type": "string"},
+                "type": {"type": "string", "enum": list(MEMORY_TYPES)},
+                "detail": {"type": "object"},
                 "source_ids": {"type": "array", "items": {"type": "string"}},
                 "tags": {"type": "array", "items": {"type": "string"}},
                 "confidence": {"type": "number", "minimum": 0, "maximum": 1},
@@ -150,6 +163,21 @@ def tool_definitions() -> list[dict]:
         },
         "memory_history": {
             "type": "object", "properties": {"memory_id": {"type": "string"}}, "required": ["memory_id"],
+        },
+        "memory_closeout_timeline": {
+            "type": "object",
+            "properties": {
+                "scope": {
+                    "type": "string",
+                    "enum": ["visible", "all"],
+                    "default": "visible",
+                    "description": "visible uses current workspace visibility; all is read-only cross-domain and requires admin.",
+                },
+                "domain": {"type": "string"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 20},
+                "before": {"type": "string", "description": "Return entries logged before this ISO timestamp."},
+                "query": {"type": "string", "description": "Optional substring filter over entry value/detail."},
+            },
         },
         "memory_get_recent": {
             "type": "object",
@@ -210,6 +238,7 @@ def tool_definitions() -> list[dict]:
     }
     workspace_aware = {
         "memory_bootstrap",
+        "memory_get_scope",
         "memory_search",
         "memory_get",
         "memory_get_detail",
@@ -222,6 +251,7 @@ def tool_definitions() -> list[dict]:
         "memory_restore",
         "memory_reclassify",
         "memory_history",
+        "memory_closeout_timeline",
         "memory_get_recent",
         "memory_propose_term",
         "memory_list_vocabulary",
@@ -304,6 +334,8 @@ def call_tool(
 
     if name == "memory_bootstrap":
         return service.bootstrap(client_id, actor, scope_context=context)
+    if name == "memory_get_scope":
+        return context.snapshot()
     if name == "memory_register_client":
         return store.register_client(
             client_id=str(arguments.get("client_id") or client_id),
@@ -371,7 +403,7 @@ def call_tool(
         assert_sources_visible(store, context, source_ids)
         if arguments.get("supersedes"):
             _assert_memory_visible(store, str(arguments["supersedes"]), context)
-        return store.add_candidate(
+        result = store.add_candidate(
             domain=context.write_domain(arguments.get("domain")),
             entity=str(arguments.get("entity") or ""), category=str(arguments.get("category") or ""),
             key=str(arguments.get("key") or ""), value=str(arguments.get("value") or ""),
@@ -383,7 +415,11 @@ def call_tool(
             reason=str(arguments.get("reason") or "Candidate submitted through MCP"),
             actor_id=actor.key_id, client_id=client_id,
             auto_register_terms=actor.has("manage_vocabulary"),
+            workspace_path=context.workspace_path,
+            workspace_key=context.workspace_key,
         )
+        result["scope"] = context.snapshot()
+        return result
     if name == "memory_update":
         memory_id = str(arguments.get("memory_id") or "")
         _assert_memory_visible(store, memory_id, context)
@@ -468,6 +504,31 @@ def call_tool(
         memory_id = str(arguments.get("memory_id") or "")
         _assert_memory_visible(store, memory_id, context)
         return store.history(memory_id)
+    if name == "memory_closeout_timeline":
+        timeline_scope = str(arguments.get("scope") or "visible").strip().lower()
+        if timeline_scope not in {"visible", "all"}:
+            raise AppError("VALIDATION_ERROR", "scope must be visible or all.", 422)
+        if timeline_scope == "all":
+            if not actor.has("admin"):
+                raise ForbiddenError(
+                    "Cross-domain closeout timeline requires the admin scope; use scope=visible otherwise."
+                )
+            selected_domain = arguments.get("domain")
+            domains = None
+        else:
+            selected_domain, domains = context.read_filter(arguments.get("domain"))
+        result = store.list_closeout_entries(
+            domain=selected_domain,
+            domains=domains,
+            limit=min(max(int(arguments.get("limit", 20)), 1), 200),
+            before=arguments.get("before"),
+            query=arguments.get("query"),
+            detail=True,
+        )
+        result["scope_mode"] = timeline_scope
+        result["read_only"] = True
+        result["workspace_scope"] = context.snapshot()
+        return result
     if name == "memory_get_recent":
         domain, domains = context.read_filter(arguments.get("domain"))
         return store.list_memories(
@@ -572,7 +633,8 @@ def handle_message(
             scope_notes = (
                 f"\n\n当前工作区已绑定业务域 {context.binding_domain}（可见域："
                 f"{', '.join(context.visible or [])}）。业务默认写入 {context.binding_domain}；"
-                "跨业务偏好显式传 domain='general'，不要访问其他业务域。"
+                "跨业务偏好显式传 domain='general'，不要访问其他业务域。写前可调用 memory_get_scope 复核；"
+                "需要查看其它域的任务日志时调用 memory_closeout_timeline(scope='all')（只读且需 admin）。"
             )
         elif context.state == "explicit":
             scope_notes = (

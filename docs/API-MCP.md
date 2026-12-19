@@ -63,11 +63,11 @@ Scope：
 
 | 方法 | 路径 | 权限 | 说明 |
 | --- | --- | --- | --- |
-| GET | `/healthz` | 无需 Key | 仅返回 `{"status":"ok","service":"P-Memory","version":"0.4.0"}`，不访问记忆数据 |
-| GET | `/` | 无需 Key | 返回管理台 HTML；实际操作需要输入管理员 Key |
+| GET | `/healthz` | 无需 Key | 仅返回 `{"status":"ok","service":"P-Memory","version":"0.5.1"}`，不访问记忆数据 |
 | GET | `/api/health` | read | 数据库状态、FTS5 integrity-check、记忆/来源/版本/客户端/冲突/审计计数 |
 | GET | `/api/protocol` | read | 系统/协议版本与工具列表 |
-| GET | `/api/bootstrap?compact_limit=100&workspace=` | read | 系统版本、21 个工具、权限、`domain_scope`、有界紧凑 `vocabulary` 与 `compact_index`、`context_budget`、`global_instructions`、`global_rules_sync`、`instruction_docs`、初始化状态等；总响应按 `PMEMORY_BOOTSTRAP_MAX_BYTES` 约束，截断状态如实返回 |
+| GET | `/api/bootstrap?compact_limit=100&workspace=` | read | 系统版本、23 个工具、权限、`domain_scope`、有界紧凑 `vocabulary` 与 `compact_index`、`context_budget`、`global_instructions`、`global_rules_sync`、`instruction_docs`、初始化状态等；总响应按 `PMEMORY_BOOTSTRAP_MAX_BYTES` 约束，截断状态如实返回 |
+| GET | `/api/scope?workspace=` | read | 写前快速解析当前作用域：工作区路径、绑定域、可见域、默认写入域、是否必须显式提供 `domain` |
 | GET | `/api/first-read?limit=100` | read | 返回 Compact Memory 索引（ACTIVE，按 importance/updated_at 排序，最多 500）及 DB 托管的 `global_instructions` |
 | GET | `/api/instructions` | read | 列出 DB 托管的指令文档元数据（不含正文） |
 | GET | `/api/instructions/{doc_key}` | read | 读取指令文档（`text` 为按客户端渲染后的正文，`template` 为可编辑模板） |
@@ -75,6 +75,8 @@ Scope：
 | GET | `/api/instructions/{doc_key}/history?include_content=false` | read | 指令文档版本历史 |
 | POST | `/api/clients/register` | read | 注册客户端；body：`client_id`、`client_version`、`capabilities` |
 | GET | `/api/clients` | admin | 列出客户端接入状态 |
+
+服务不提供管理后台；`GET /` 与 `/static/*` 均返回 404。所有操作通过 MCP、REST 或 CLI 完成。
 
 工作区管理（均要求 `manage_vocabulary`）：
 
@@ -89,9 +91,9 @@ Scope：
 ```json
 {
   "system": "P-Memory",
-  "system_version": "0.4.0",
-  "memory_protocol_version": "1.3",
-  "schema_version": "4",
+  "system_version": "0.5.1",
+  "memory_protocol_version": "1.4",
+  "schema_version": "5",
   "library_id": "library_personal_001",
   "default_domain": null,
   "domain_scope": {"state": "unbound", "scoped": false, "default_domain": null, "visible_domains": ["general"], "workspace": {"path": "D:\\new-business", "source": "bridge_cwd", "binding": null, "candidate_domain": "new-business"}, "available_domains": [{"domain": "general", "name": "通用"}], "write_policy": "explicit_required"},
@@ -129,6 +131,7 @@ Scope：
 | GET | `/api/memories/{memory_id}?detail=false` | read | 读取单条记忆，默认精简结构 |
 | GET | `/api/memories/{memory_id}/detail` | read | 读取完整结构（包含 `detail` JSON） |
 | GET | `/api/memories/{memory_id}/history` | read | 返回按 version 升序的完整快照、原因、actor_id、client_id、snapshot_sha256 |
+| GET | `/api/closeouts?scope=visible&domain=&limit=20&before=&q=&workspace=` | read | 按时间倒序读取独立 closeout 条目。`scope=visible` 只读当前工作区可见域；`scope=all` 是只读跨域时间线，需要 `admin`。每条固定带 `domain`、`memory_id`、`entry_id`、`logged_at`、`log_version`、`detail` |
 
 `/api/search` 响应：
 
@@ -155,7 +158,7 @@ Scope：
 
 | 方法 | 路径 | 权限 | 说明 |
 | --- | --- | --- | --- |
-| POST | `/api/memories/candidates` | write_candidate | body：`entity`、`category`、`key`、`value`（必填）、`type`（默认 `INFERENCE`）、`detail`、`source_ids`、`tags`、`confidence`（默认 0.7）、可选 `importance`/`supersedes`、`reason` |
+| POST | `/api/memories/candidates` | write_candidate | body schema 在 OpenAPI 中为 `CandidateRequest`：`entity`、`category`、`key`、`value`（必填）、`type`（默认 `INFERENCE`）、`detail`、`source_ids`、`tags`、`confidence`（默认 0.7）、可选 `domain`/`workspace`/`importance`/`supersedes`/`reason`；`category` 是固定枚举，不是 vocabulary dimension |
 | PUT | `/api/memories/{memory_id}` | manage_memory | body 可含 `value`、`detail`、`status`、`confidence`、`importance`、`tags`、`reason`；保留旧版本，并发版本不匹配返回 409 |
 | POST | `/api/memories/{memory_id}/restore` | manage_memory | body：`{"version": 1}`；将历史快照写回并生成新版本 |
 | POST | `/api/memories/{memory_id}/reclassify` | manage_memory | body 可含 `entity`、`category`、`key`、`domain`、`type`、`reason`；按词表校验、生成 `RECLASSIFY` 新版本，并在同一事务按当前记忆引用重算关联来源的 `domain` |
@@ -172,6 +175,10 @@ Scope：
 4. 校验失败：422 `VALIDATION_ERROR`（未知分类/类型、缺少字段、未知 source_id、置信度/importance 越界、低置信度 FACT 已自动降级而不会报错）。
 
 强制收尾日志采用原生追加语义：各 ACTIVE 业务域自动预置 `entity=task`、`category=EVENTS`、`key=task_closeout_log`、`tag=日志`。首次候选返回 `CREATED`；后续调用把新条目追加到同一记忆的 `detail.entries` 并生成 `APPEND` 版本，返回 `candidate_status=APPENDED` 与 `log_entry_count`，不会把不同任务结果判成 key 冲突。服务端固定此工作流为 `type=INFERENCE` 并自动补 `日志` 标签；新业务域激活时也会自动获得这三个核心词条。
+
+每条 closeout 同时写入独立 `closeout_entries` 表，返回中的 `closeout` 对象固定包含 `entry_id`、`domain`、`memory_id`、`entry_index`、`entry_count`、`log_version`、`logged_at` 和实际工作区归属；不再需要从单个 `version` 猜测全局顺序。候选响应还带 `scope`（绑定域、默认写入域、可见域）。运行中的 `POST /api/memories/candidates` 与 `memory_add_candidate` 都返回这些字段；响应头也会带 `X-P-Memory-Scope-State`、`X-P-Memory-Workspace-Binding`、`X-P-Memory-Write-Domain` 等提示。升级时会把旧 `detail.entries` 自动回填到独立表，旧记录不丢失。
+
+`GET /api/closeouts` 的 `scope=all` 只跨域读取 closeout，不放开普通记忆的跨域读取，并写 `closeout.timeline` 审计；低权限 Key 仍只能读 `scope=visible`。翻页使用 `before=<上一条 logged_at>`。
 
 `POST /api/memories/merge` 会先更新 primary（`event=MERGE`），再把 duplicate 置为 `ARCHIVED`（生成 duplicate 的新版本），因此双方 `history` 都保留。
 
@@ -219,6 +226,7 @@ Scope：
 | `memory_bootstrap` | read | 同 `/api/bootstrap` |
 | `memory_register_client` | read | 参数 `client_id`（必填）、`client_version`、`capabilities`；只写 `clients` 表 |
 | `memory_bind_workspace` | manage_vocabulary | 参数 `domain`（必填）、可选 `workspace`/`domain_name`/`domain_description`/`force`/`reason`；绑定当前工作区到已有域或自动建域并绑定，`general` 禁止绑定 |
+| `memory_get_scope` | read | 写前解析当前作用域；返回 `state`、工作区、绑定域、可见域、默认写入域和是否需要显式 `domain` |
 | `memory_search` | read | 参数 `query`（必填）、`category`、`type`、`status`（默认 ACTIVE）、`entity`、`tag`、`valid_from`、`valid_until`、`limit`、`detail` |
 | `memory_get` | read | 参数 `memory_id`；精简记忆 |
 | `memory_get_detail` | read | 参数 `memory_id`；含完整 detail |
@@ -234,11 +242,12 @@ Scope：
 | `memory_list_vocabulary` | read | 参数 `domain`、`dimension`、`category`、`status`（默认 ACTIVE，可为 PENDING/REJECTED/DEPRECATED/ALL） |
 | `memory_review_term` | manage_vocabulary | 参数 `term_id`、`action`（approve/reject/update/deprecate/merge）、`reason` 及对应修改字段 |
 | `memory_history` | read | 参数 `memory_id` |
+| `memory_closeout_timeline` | read | 参数 `scope`（`visible`/`all`，默认 visible）、`domain`、`limit`（最大 200）、`before`、`query`；按独立条目读取 closeout，`scope=all` 为只读跨域且需要 `admin` |
 | `memory_get_recent` | read | 参数 `limit`（默认 100，最大 200）、`domain`、`category`、`tag`；用于读取更多 Compact Memory 列表 |
 | `memory_get_instruction` | read | 参数 `doc_key`；读取 DB 托管的指令文档（`global-memory` 已随 bootstrap 默认下发；其余见 `instruction_docs`） |
 | `memory_health` | read | 同 `/api/health` |
 
-说明：MCP 共 21 个工具。除 `memory_register_client`、`memory_get_instruction`、`memory_health` 外，上述记忆工具均接受可选 `workspace=<绝对路径>`；它优先于桥接请求头，用于共享连接跨工作区调用。删除、批量修改仍仅通过 REST/管理台暴露，指令文档修改、密钥/备份管理仅 `admin`。
+说明：MCP 共 23 个工具。除 `memory_register_client`、`memory_get_instruction`、`memory_health` 外，上述记忆工具均接受可选 `workspace=<绝对路径>`；它优先于桥接请求头，用于共享连接跨工作区调用。删除、批量修改仍仅通过 REST 暴露，指令文档修改、密钥/备份管理仅 `admin`。
 
 ## 4. MCP 传输
 
@@ -349,5 +358,5 @@ python -m pmemory.mcp_stdio
 
 - `instruction_docs` 表存放规范正文，`instruction_doc_versions` 保存每次修改的版本快照（`PUT /api/instructions/{doc_key}` 或 CLI `python -m pmemory.cli instruction set`）。
 - 内置种子文档：`global-memory`（随 bootstrap 默认下发）、`client-onboarding`、`vocabulary-guide`、`memory-migration`、`correction-guide`。正文支持 `{{client_id}}` 占位符，读取时按当前客户端渲染。
-- 管理台“指令文档（记忆库自动下发）”可直接编辑模板；运行规范以 DB 为准，仓库不再保留重复的客户端规范长文档。
-- 客户端全局规则自更新：`bootstrap.global_rules_sync.command` 自带当前服务 `--url` 与 `--key-file`；未知客户端再追加 `--target <AGENTS.md/CLAUDE.md>`，`--dry-run` 预览。脚本从 bootstrap 拉取 `global_instructions` 正文写入独占行标记的托管块，只替换标记区间并保留 `.pmemory.bak`；BOM 会保留，标记缺失或重复时安全失败不写文件。服务启动脚本自动执行 `--sync-known --provision-key`，仅对当前默认本机实例创建或轮换唯一的共享 `shared-ai` admin Key，并自动升级旧低权限 `shared-ai`：先验证新 Key，再原子替换 Key 文件与 Codex/DSH 凭据，并撤销旧分散或低权限 AI Key；管理台 Key、只读设备 Key 与输出/日志均不受影响且不含明文。MCP `initialize.instructions` 也动态携带 DB 中的全局与接入规范。
+- 指令模板通过 `PUT /api/instructions/{doc_key}` 或 CLI `python -m pmemory.cli instruction set` 维护；运行规范以 DB 为准，仓库不再保留重复的客户端规范长文档。
+- 客户端全局规则自更新：`bootstrap.global_rules_sync.command` 自带当前服务 `--url` 与 `--key-file`；未知客户端再追加 `--target <AGENTS.md/CLAUDE.md>`，`--dry-run` 预览。脚本从 bootstrap 拉取 `global_instructions` 正文写入独占行标记的托管块，只替换标记区间并保留 `.pmemory.bak`；BOM 会保留，标记缺失或重复时安全失败不写文件。服务启动脚本自动执行 `--sync-known --provision-key`，仅对当前默认本机实例创建或轮换唯一的共享 `shared-ai` admin Key，并自动升级旧低权限 `shared-ai`：先验证新 Key，再原子替换 Key 文件与 Codex/DSH 凭据，并撤销旧分散或低权限 AI Key；只读设备 Key 与输出/日志均不受影响且不含明文。MCP `initialize.instructions` 也动态携带 DB 中的全局与接入规范。

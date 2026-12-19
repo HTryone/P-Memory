@@ -56,7 +56,7 @@ Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:8787/api/backup' -Headers 
 }
 ```
 
-管理台“创建加密备份”按钮调用同一接口。备份/恢复期间服务会主动关闭并重建自身连接，建议在低并发时执行，不要与大批量写入并行。
+备份/恢复期间服务会主动关闭并重建自身连接，建议在低并发时执行，不要与大批量写入并行。
 
 ## 4. 校验备份
 
@@ -82,7 +82,7 @@ Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:8787/api/backup/verify' `
 
 ### 5.1 服务运行中（推荐，在线恢复）
 
-管理员调用 `POST /api/backup/restore` 或使用管理台“恢复备份”：
+管理员调用 `POST /api/backup/restore`：
 
 ```json
 {

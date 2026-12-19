@@ -73,6 +73,20 @@ class DomainScope:
     def visible(self) -> list[str] | None:
         return list(self.visible_domains) if self.visible_domains is not None else None
 
+    def snapshot(self) -> dict[str, Any]:
+        return {
+            "state": self.state,
+            "workspace_path": self.workspace_path,
+            "workspace_key": self.workspace_key,
+            "workspace_source": self.workspace_source,
+            "binding_domain": self.binding_domain,
+            "candidate_domain": self.candidate_domain,
+            "explicit_domain": self.explicit_domain,
+            "visible_domains": self.visible,
+            "default_write_domain": self.scope_domain,
+            "write_requires_explicit_domain": self.state in {"unbound", "unscoped"},
+        }
+
     def _details(self, *, require_bind: bool = False) -> dict[str, Any]:
         details: dict[str, Any] = {
             "state": self.state,

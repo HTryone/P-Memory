@@ -117,12 +117,14 @@ def test_http_auth_search_backup_restore() -> None:
 
     with httpx.Client(base_url=base, timeout=10.0) as client:
         assert client.get("/api/health", headers=headers).status_code == 200
+        assert client.get("/").status_code == 404
+        assert client.get("/static/admin.html").status_code == 404
         unauthorized = client.get("/api/health")
         assert unauthorized.status_code == 401
         bootstrap_response = client.get("/api/bootstrap", headers=headers)
         assert bootstrap_response.status_code == 200
         bootstrap = bootstrap_response.json()
-        assert len(bootstrap["tools"]) == 21
+        assert len(bootstrap["tools"]) == 23
         assert isinstance(bootstrap["compact_index"], list)
         assert bootstrap["global_instructions"]["doc_key"] == "global-memory"
         assert "memory_bootstrap" in bootstrap["global_instructions"]["text"]
@@ -208,7 +210,7 @@ def test_http_auth_search_backup_restore() -> None:
             "/mcp/messages", headers=headers,
             json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
         ).json()
-        assert len(tools["result"]["tools"]) == 21
+        assert len(tools["result"]["tools"]) == 23
         mcp_search = client.post(
             "/mcp/messages", headers=headers,
             json={
@@ -341,6 +343,10 @@ def test_closeout_log_appends_without_conflicts() -> None:
     assert "日志" in first["tags"]
     assert first["detail"]["entry_count"] == 1
     assert len(first["detail"]["entries"]) == 1
+    assert first["closeout"]["domain"] == "general"
+    assert first["closeout"]["memory_id"] == first["memory_id"]
+    assert first["closeout"]["entry_index"] == 1
+    assert first["closeout"]["logged_at"]
 
     second = store.add_candidate(
         domain="general", entity="task", category="EVENTS", key="task_closeout_log",
@@ -354,6 +360,10 @@ def test_closeout_log_appends_without_conflicts() -> None:
     assert second["version"] == 2
     assert second["log_entry_count"] == 2
     assert second["detail"]["entry_count"] == 2
+    assert second["closeout"]["domain"] == "general"
+    assert second["closeout"]["memory_id"] == first["memory_id"]
+    assert second["closeout"]["entry_index"] == 2
+    assert second["closeout"]["log_version"] == second["version"]
     assert [entry["value"] for entry in second["detail"]["entries"]] == [
         "第一项收尾日志：规范已补齐", "第二项收尾日志：部署已验收",
     ]
@@ -362,6 +372,22 @@ def test_closeout_log_appends_without_conflicts() -> None:
     assert [item["event"] for item in store.history(first["memory_id"])] == ["ADD", "APPEND"]
     search = store.search_memories("第一项收尾日志", limit=10)
     assert search["count"] == 1 and search["results"][0]["memory_id"] == first["memory_id"]
+    timeline = store.list_closeout_entries(domain="general", limit=10)
+    assert timeline["count"] == 2 and timeline["has_more"] is False
+    assert [entry["value"] for entry in timeline["entries"]] == [
+        "第二项收尾日志：部署已验收", "第一项收尾日志：规范已补齐",
+    ]
+    assert {entry["domain"] for entry in timeline["entries"]} == {"general"}
+    assert {entry["memory_id"] for entry in timeline["entries"]} == {first["memory_id"]}
+    assert all(entry["entry_id"] and entry["logged_at"] for entry in timeline["entries"])
+    store.connection().execute("DELETE FROM closeout_entries")
+    store.connection().commit()
+    store.initialize()
+    backfilled = store.list_closeout_entries(domain="general", limit=10)
+    assert backfilled["count"] == 2
+    assert [entry["value"] for entry in backfilled["entries"]] == [
+        "第二项收尾日志：部署已验收", "第一项收尾日志：规范已补齐",
+    ]
 
     store.ensure_domain(
         "newlogdomain", name="新日志域", description="验证新业务域自动获得核心日志词条",
@@ -391,6 +417,147 @@ def test_closeout_log_appends_without_conflicts() -> None:
             reason="must remain core", actor_id="test-actor", client_id="test-client",
         ),
     )
+
+
+def test_closeout_timeline_http_scope_and_openapi_schema() -> None:
+    settings = isolated_settings()
+    service = MemoryService(settings)
+    raw_admin, _ = service.keys.issue(
+        "timeline-admin", ["read", "write_candidate", "manage_vocabulary", "admin"], "timeline-admin"
+    )
+    raw_reader, _ = service.keys.issue("timeline-reader", ["read"], "timeline-reader")
+    app = create_app(settings)
+    server, thread, base = launch_server(app)
+    headers = {"X-API-Key": raw_admin, "X-Client-Id": "timeline-client"}
+    reader_headers = {"X-API-Key": raw_reader, "X-Client-Id": "timeline-reader"}
+    alpha = r"C:\P-Memory-Timeline\alpha"
+    beta = r"C:\P-Memory-Timeline\beta"
+    try:
+        with httpx.Client(base_url=base, timeout=10.0) as client:
+            for workspace, domain in ((alpha, "alpha"), (beta, "beta")):
+                bound = client.post(
+                    "/api/workspaces/bind",
+                    headers=headers,
+                    json={
+                        "workspace": workspace,
+                        "domain": domain,
+                        "domain_name": domain,
+                        "domain_description": f"{domain} timeline test",
+                    },
+                )
+                assert bound.status_code == 200
+            first = client.post(
+                "/api/memories/candidates",
+                headers=headers,
+                json={
+                    "workspace": alpha,
+                    "entity": "task",
+                    "category": "EVENTS",
+                    "key": "task_closeout_log",
+                    "value": "alpha 第一条任务",
+                    "detail": {"status": "completed", "date": "2026-12-19"},
+                    "tags": ["日志"],
+                },
+            )
+            assert first.status_code == 200
+            first_payload = first.json()
+            assert first_payload["scope"]["binding_domain"] == "alpha"
+            assert first_payload["scope"]["default_write_domain"] == "alpha"
+            assert first_payload["closeout"]["domain"] == "alpha"
+            assert first_payload["closeout"]["memory_id"] == first_payload["memory_id"]
+            assert first_payload["closeout"]["logged_at"]
+            assert first.headers["x-p-memory-workspace-binding"] == "alpha"
+            assert first.headers["x-p-memory-write-domain"] == "alpha"
+
+            second = client.post(
+                "/api/memories/candidates",
+                headers=headers,
+                json={
+                    "workspace": beta,
+                    "entity": "task",
+                    "category": "EVENTS",
+                    "key": "task_closeout_log",
+                    "value": "beta 第一条任务",
+                    "detail": {"status": "completed", "date": "2026-12-19"},
+                    "tags": ["日志"],
+                },
+            )
+            assert second.status_code == 200
+            assert second.json()["closeout"]["domain"] == "beta"
+
+            resolved = client.get("/api/scope", headers=headers, params={"workspace": alpha}).json()
+            assert resolved["workspace_path"] == alpha
+            assert resolved["binding_domain"] == "alpha"
+            assert resolved["default_write_domain"] == "alpha"
+
+            visible = client.get(
+                "/api/closeouts", headers=reader_headers, params={"workspace": alpha, "limit": 20}
+            )
+            assert visible.status_code == 200
+            visible_payload = visible.json()
+            assert visible_payload["scope_mode"] == "visible"
+            assert visible_payload["read_only"] is True
+            assert {entry["domain"] for entry in visible_payload["entries"]} == {"alpha"}
+
+            forbidden = client.get(
+                "/api/closeouts", headers=reader_headers, params={"scope": "all", "limit": 20}
+            )
+            assert forbidden.status_code == 403
+            timeline = client.get(
+                "/api/closeouts", headers=headers, params={"scope": "all", "limit": 20}
+            )
+            assert timeline.status_code == 200
+            timeline_payload = timeline.json()
+            assert timeline_payload["scope_mode"] == "all"
+            assert timeline_payload["count"] == 2
+            assert {entry["domain"] for entry in timeline_payload["entries"]} == {"alpha", "beta"}
+            for entry in timeline_payload["entries"]:
+                assert entry["memory_id"] and entry["entry_id"]
+                assert entry["logged_at"] and entry["log_version"] == 1
+            paged = client.get(
+                "/api/closeouts",
+                headers=headers,
+                params={"scope": "all", "limit": 1},
+            ).json()
+            assert paged["count"] == 1 and paged["has_more"] is True and paged["next_before"]
+
+            def mcp_call(name: str, arguments: dict) -> tuple[bool, object]:
+                response = client.post(
+                    "/mcp/messages",
+                    headers=headers,
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {"name": name, "arguments": arguments},
+                    },
+                )
+                assert response.status_code == 200, response.text
+                result = response.json()["result"]
+                return bool(result.get("isError")), json.loads(result["content"][0]["text"])
+
+            mcp_error, mcp_scope = mcp_call("memory_get_scope", {"workspace": alpha})
+            assert mcp_error is False and mcp_scope["binding_domain"] == "alpha"
+            mcp_error, mcp_timeline = mcp_call(
+                "memory_closeout_timeline",
+                {"scope": "all", "limit": 20},
+            )
+            assert mcp_error is False
+            assert mcp_timeline["count"] == 2
+            assert {entry["domain"] for entry in mcp_timeline["entries"]} == {"alpha", "beta"}
+
+            openapi = client.get("/openapi.json").json()
+            request_body = openapi["paths"]["/api/memories/candidates"]["post"]["requestBody"]
+            schema_ref = request_body["content"]["application/json"]["schema"]["$ref"]
+            schema_name = schema_ref.rsplit("/", 1)[-1]
+            candidate_schema = openapi["components"]["schemas"][schema_name]
+            assert "USER_PROFILE" in candidate_schema["properties"]["category"]["enum"]
+            assert "EVENTS" in candidate_schema["properties"]["category"]["enum"]
+            assert "/api/closeouts" in openapi["paths"]
+            assert "/api/scope" in openapi["paths"]
+    finally:
+        server.should_exit = True
+        thread.join(timeout=5)
 
 
 def test_merge_delete_batch_and_reindex() -> None:
@@ -567,14 +734,14 @@ def test_mcp_stdio_two_clients_and_permissions() -> None:
         })
         assert initialized["result"]["serverInfo"]["name"] == "pmemory"
         tools = rpc(client_a, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
-        assert len(tools["result"]["tools"]) == 21
+        assert len(tools["result"]["tools"]) == 23
         bootstrap = rpc(client_a, {
             "jsonrpc": "2.0", "id": 3, "method": "tools/call",
             "params": {"name": "memory_bootstrap", "arguments": {}},
         })
         is_error, bootstrap_payload = tool_result(bootstrap)
         assert is_error is False and bootstrap_payload["system"] == "P-Memory"
-        assert len(bootstrap_payload["tools"]) == 21
+        assert len(bootstrap_payload["tools"]) == 23
         assert bootstrap_payload["onboarding"]["workflows"]["write_memory"]
         assert bootstrap_payload["onboarding"]["workflows"]["closeout_log"]
         assert bootstrap_payload["onboarding"]["workflows"]["sync_global_rules"]
@@ -1331,7 +1498,10 @@ def test_workspace_binding_isolation_and_paths() -> None:
             assert stdio_unbound["domain_scope"]["state"] == "unbound"
             assert stdio_unbound["domain_scope"]["workspace"]["path"] == str(ROOT)
             assert stdio_unbound["domain_scope"]["workspace"]["source"] == "request_header"
-            assert stdio_unbound["domain_scope"]["workspace"]["candidate_domain"] == "pmemory"
+            assert (
+                stdio_unbound["domain_scope"]["workspace"]["candidate_domain"]
+                == suggest_workspace_domain(str(ROOT))
+            )
             error_flag, stdio_blocked = stdio_tool(unbound_process, "memory_add_candidate", {
                 "entity": "shared_note", "category": "PREFERENCES", "key": "shared_note",
                 "value": "stdio 自动 cwd 不应盲写",

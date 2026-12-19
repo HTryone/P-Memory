@@ -35,7 +35,7 @@
 
 实际结果：**全部检查 PASS，E2E PASS**（退出码 0）。覆盖：
 
-- `/healthz`、`/api/health` FTS5、管理台页面、未授权拒绝。
+- `/healthz`、`/api/health` FTS5、根路径与静态管理页已移除（404）、未授权拒绝。
 - bootstrap 默认下发 `compact_index`、`global_instructions`、5 个内置指令文档、词表与权限。
 - 候选写入后重新 bootstrap 即可在 `compact_index` 看到 ACTIVE 记忆。
 - DB 指令文档读取、admin 更新、bootstrap 实时反映、版本历史、重启后持久化。
@@ -57,7 +57,6 @@
 - 数据库迁移后：`schema_version=2`；`memories=54`、`sources=107`、`versions=54`、`conflicts=0`、`active_memories=54`，与部署前基线一致；自动回填 `vocab_terms=139`、内置 `instruction_docs=5`。
 - `verify-client.py --client codex-desktop`：全部 PASS；bootstrap `tools=19`、`compact_index=54`、`global_instructions=v1`、`instruction_docs=5`、`vocabulary active_terms=139`。
 - `verify-client.py --client generic-ai`：全部 PASS（管理员 Key 权限字段正常）。
-- 管理台 `/` 已包含“指令文档（记忆库自动下发）”面板。
 - Codex 全局规则 `C:\Users\Htryone\.codex\AGENTS.md` 已写入 `global-memory v1` 托管块（实际全局正文 1718 字符），开局即加载全局内容。
 
 ## v0.3.0 增量验证（2026-12-19）

@@ -90,12 +90,14 @@ TOOLS = [
     {"name": "memory_bootstrap", "permission": "read", "description": "FIRST CALL in every new session: returns system info, permissions, self-onboarding guide, DB-hosted global_instructions, global_rules_sync, a byte-budgeted compact_index, bounded compact vocabulary manifest, context_budget, instruction_docs and tools. Full vocabulary details and deeper memory bodies load on demand."},
     {"name": "memory_register_client", "permission": "read", "description": "Register client identity, version and capabilities."},
     {"name": "memory_bind_workspace", "permission": "manage_vocabulary", "description": "Bind the current absolute workspace path to an existing business domain, or create and bind a new domain. Defaults to the workspace supplied by the MCP bridge/request; admin/manage_vocabulary can create a new domain. general cannot be bound. Existing bindings require explicit force to move."},
+    {"name": "memory_get_scope", "permission": "read", "description": "Resolve current workspace binding, visible domains, default write domain and explicit-domain requirement before writing."},
     {"name": "memory_search", "permission": "read", "description": "Search memories with Chinese/English terms, domain/category/type/tag/entity/date filters."},
     {"name": "memory_get", "permission": "read", "description": "Read one compact memory."},
     {"name": "memory_get_detail", "permission": "read", "description": "Read full structured details of one memory."},
     {"name": "memory_get_source", "permission": "read", "description": "Read archived source evidence."},
     {"name": "memory_get_recent", "permission": "read", "description": "Read recent memories (compact index); filter by domain/category/tag."},
     {"name": "memory_history", "permission": "read", "description": "List immutable version history for one memory."},
+    {"name": "memory_closeout_timeline", "permission": "read", "description": "Read independent closeout entries with domain, memory_id, entry_id, time and detail; scope=visible|all (all is read-only cross-domain, admin only)."},
     {"name": "memory_health", "permission": "read", "description": "Check service, index and vocabulary health."},
     {"name": "memory_list_vocabulary", "permission": "read", "description": "List vocabulary domains and terms (ACTIVE by default; status=PENDING/REJECTED/DEPRECATED/ALL for review)."},
     {"name": "memory_get_instruction", "permission": "read", "description": "Read a DB-hosted instruction document (doc_key; global-memory is already included in memory_bootstrap by default; see bootstrap.instruction_docs for all docs)."},
@@ -270,8 +272,8 @@ class MemoryService:
             "effective_scopes": effective_scopes,
             "can": can,
             "note": (
-                "Operations outside your effective scopes return FORBIDDEN. Ask the user to perform them "
-                "in the local admin console or issue a key with the needed scope. Trusted local AI clients "
+                "Operations outside your effective scopes return FORBIDDEN. Use an MCP/REST/CLI credential "
+                "with the needed scope. Trusted local AI clients "
                 "share the admin shared-ai key with distinct client_id values; only external shares use "
                 "least-privilege keys. Never print a key or expose the key file outside trusted local clients."
             ),
@@ -348,6 +350,7 @@ class MemoryService:
                     "Treat closeout logging as a mandatory system norm, not a user preference; do not wait for the user to ask and never classify it under user/PREFERENCES.",
                     "Trigger before the final reply after task completion, deployment, a meaningful batch/milestone, a blocker/pause, or a context switch; submit one entry per task/milestone without duplicate retries.",
                     "Use memory_add_candidate in the current/default business domain with entity='task', category='EVENTS', key='task_closeout_log', type='INFERENCE', and tags containing '日志'. The first entry returns CREATED; later entries append to one per-domain memory and return APPENDED with version history.",
+                    "Each closeout is an independent entry with closeout.entry_id/domain/memory_id/logged_at; page history with memory_closeout_timeline (scope=all is read-only cross-domain, admin only).",
                     "Write a concise outcome in value; include date, status, summary, changes, verification, commits, deployment, pending and next_steps in detail. Reference evidence without storing secrets or raw chat transcripts.",
                     "Do not create local task/deployment/progress log files, reports or duplicate Markdown. Service process/error/startup-sync logs remain operational infrastructure.",
                     "If the vocabulary is missing on an older instance, follow VOCABULARY_TERM_REQUIRED with memory_propose_term and truthfully report PENDING. Never invent terms, bypass approval, or claim a failed/unavailable write succeeded.",
@@ -374,11 +377,12 @@ class MemoryService:
                     "general is shared across all workspaces and holds only cross-business preferences, discipline, environment facts and navigation; each business has its own domain (for example relay, infra, controlhub, pmemory).",
                     "The MCP stdio bridge derives the absolute workspace from --workspace/PMEMORY_WORKSPACE or its real process cwd and sends X-P-Memory-Workspace. A per-call workspace=<absolute path> overrides it when a client reuses a connection across workspaces. Paths are mapped by longest-prefix binding.",
                     "state=bound: reads/writes only the mapped domain plus general; default writes go to the mapped domain; pass domain='general' explicitly for a cross-business preference. state=unbound: only explicit general access is allowed and memory_bind_workspace is required first. state=unscoped: legacy reads are broad, but writes require workspace or an explicit domain.",
+                    "When attribution is uncertain, call memory_get_scope or GET /api/scope before writing; responses also expose the resolved scope.",
                     "memory_bind_workspace binds the current workspace to an existing domain or creates a new domain plus core closeout terms for admin/manage_vocabulary callers. general cannot be bound. Change an existing binding only with force=true. After binding, propose missing entity/key terms normally; no code change is needed.",
                 ],
                 "handle_conflict": [
                     "A stronger same-identity candidate (higher type rank, or equal rank with confidence >= current) auto-supersedes and returns AUTO_UPDATED with retained history. Weaker or incomparable evidence returns CONFLICT_CREATED and never overwrites the active memory.",
-                    "Do not silently retry or bypass conflicts: report conflict_id and let the user resolve it in the admin console or via POST /api/conflicts/{conflict_id}/resolve (accept | reject) with a manage_memory/admin key.",
+                    "Do not silently retry or bypass conflicts: resolve conflict_id via POST /api/conflicts/{conflict_id}/resolve (accept | reject) with a manage_memory/admin key.",
                 ],
             },
             "examples": {
@@ -429,7 +433,7 @@ class MemoryService:
             "key_management": (
                 "All trusted local AI clients share one admin key (`shared-ai`) while keeping per-client identity "
                 "through X-Client-Id/PMEMORY_CLIENT_ID for audit. Only external shares use least-privilege keys "
-                "(for example read-only Android); the local admin console key remains separate. "
+                "(for example read-only Android). "
                 "scopes: read; write_candidate (implies read+propose_term); "
                 "propose_term; manage_memory; manage_vocabulary; admin (implies all). Keys live only in the local private "
                 "D:\\P-Memory\\.secrets\\client-keys.txt file; never print, log, commit, or expose the key file "

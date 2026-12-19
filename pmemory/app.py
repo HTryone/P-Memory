@@ -9,12 +9,12 @@ import time
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
 from fastapi import Depends, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse
-from fastapi.staticfiles import StaticFiles
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict, Field
 
 from pmemory import __version__, MEMORY_PROTOCOL_VERSION, SYSTEM_NAME
 from pmemory.config import Settings
@@ -35,10 +35,54 @@ from pmemory.scope import (
 )
 from pmemory.security import Principal, VALID_SCOPES
 from pmemory.service import MemoryService
+from pmemory.store import CATEGORIES, MEMORY_TYPES
 from pmemory.timeutil import now_iso, now_utc, parse_time
+from pmemory.workspace_paths import encode_workspace_header
 
 
 LOGGER = logging.getLogger("pmemory")
+
+
+class CandidateRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    entity: str = Field(..., description="ACTIVE vocabulary entity in the target domain.")
+    category: str = Field(
+        ...,
+        description=(
+            "Fixed memory category. This is a candidate/key attribute, not a vocabulary dimension; "
+            "a key term must be bound to the same category."
+        ),
+        json_schema_extra={"enum": list(CATEGORIES)},
+    )
+    key: str = Field(..., description="ACTIVE vocabulary key in the target domain.")
+    value: str = Field(..., min_length=1, description="Durable memory text or one-line closeout result.")
+    domain: str | None = Field(
+        None,
+        description="Optional explicit domain; omitted writes use the workspace binding or fail when unscoped.",
+    )
+    workspace: str | None = Field(
+        None,
+        description="Optional absolute workspace path used for longest-prefix domain resolution.",
+    )
+    type: str = Field(
+        "INFERENCE",
+        description="Memory type; closeout task/task_closeout_log entries are always stored as INFERENCE.",
+        json_schema_extra={"enum": list(MEMORY_TYPES)},
+    )
+    detail: dict[str, Any] = Field(
+        default_factory=dict,
+        description=(
+            "Structured details. For closeout logs include date, status, summary, changes, "
+            "verification, commits, deployment, pending and next_steps."
+        ),
+    )
+    source_ids: list[str] = Field(default_factory=list)
+    tags: list[str] = Field(default_factory=list)
+    confidence: float = Field(0.7, ge=0.0, le=1.0)
+    importance: float | None = Field(None, ge=0.0, le=1.0)
+    supersedes: str | None = Field(None, description="Optional active memory id to supersede.")
+    reason: str | None = None
 
 
 def configure_logging(settings: Settings) -> None:
@@ -200,6 +244,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         response.headers["X-PMemory-Version"] = __version__
         elapsed = round((time.monotonic() - started) * 1000, 2)
         response.headers["X-Response-Time-Ms"] = str(elapsed)
+        context = getattr(request.state, "scope_context", None)
+        if context is not None:
+            response.headers["X-P-Memory-Scope-State"] = context.state
+            if context.binding_domain:
+                response.headers["X-P-Memory-Workspace-Binding"] = context.binding_domain
+            if context.scope_domain:
+                response.headers["X-P-Memory-Write-Domain"] = context.scope_domain
+            if context.visible:
+                response.headers["X-P-Memory-Visible-Domains"] = ",".join(context.visible)
+            if context.workspace_path:
+                response.headers["X-P-Memory-Workspace"] = encode_workspace_header(context.workspace_path)
         return response
 
     def principal(request: Request, scope: str = "read") -> Principal:
@@ -271,7 +326,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return explicit or actor.client_id
 
     def request_scope(request: Request, workspace: str | None = None) -> DomainScope:
-        return resolve_scope(service.store, request.headers, workspace)
+        context = resolve_scope(service.store, request.headers, workspace)
+        request.state.scope_context = context
+        return context
 
     def _read_filters(
         request: Request,
@@ -326,6 +383,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             scope_context=request_scope(request, workspace),
             service_url=str(request.base_url).rstrip("/"),
         )
+
+    @app.get("/api/scope")
+    def get_scope(
+        request: Request,
+        workspace: str | None = None,
+        _actor: Principal = Depends(require_read),
+    ):
+        return request_scope(request, workspace).snapshot()
 
     @app.get("/api/first-read")
     def first_read(
@@ -486,28 +551,39 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return result
 
     @app.post("/api/memories/candidates")
-    def add_candidate(request: Request, actor: Principal = Depends(require_write_candidate)):
-        payload = body(request)
-        required = ["entity", "category", "key", "value"]
-        missing = [item for item in required if not payload.get(item)]
+    def add_candidate(
+        payload: CandidateRequest,
+        request: Request,
+        actor: Principal = Depends(require_write_candidate),
+    ):
+        required = {
+            "entity": payload.entity,
+            "category": payload.category,
+            "key": payload.key,
+            "value": payload.value,
+        }
+        missing = [item for item, value in required.items() if not value]
         if missing:
             raise ValidationError(f"Missing required fields: {', '.join(missing)}")
-        context = request_scope(request, payload.get("workspace"))
-        assert_sources_visible(service.store, context, payload.get("source_ids") or [])
-        if payload.get("supersedes"):
-            _assert_memory_visible(request, str(payload["supersedes"]), payload.get("workspace"))
+        context = request_scope(request, payload.workspace)
+        assert_sources_visible(service.store, context, payload.source_ids)
+        if payload.supersedes:
+            _assert_memory_visible(request, payload.supersedes, payload.workspace)
         result = service.store.add_candidate(
-            domain=_write_domain(request, payload.get("domain"), payload.get("workspace")),
-            entity=str(payload["entity"]), category=str(payload["category"]), key=str(payload["key"]),
-            value=str(payload["value"]), memory_type=str(payload.get("type") or "INFERENCE"),
-            detail=dict(payload.get("detail") or {}), source_ids=list(payload.get("source_ids") or []),
-            tags=list(payload.get("tags") or []), confidence=float(payload.get("confidence", 0.7)),
-            importance=payload.get("importance"),
-            supersedes=payload.get("supersedes"),
-            reason=str(payload.get("reason") or "Candidate submitted by AI client"),
+            domain=context.write_domain(payload.domain),
+            entity=payload.entity, category=payload.category, key=payload.key,
+            value=payload.value, memory_type=str(payload.type or "INFERENCE"),
+            detail=dict(payload.detail or {}), source_ids=list(payload.source_ids or []),
+            tags=list(payload.tags or []), confidence=float(payload.confidence),
+            importance=payload.importance,
+            supersedes=payload.supersedes,
+            reason=str(payload.reason or "Candidate submitted by AI client"),
             actor_id=actor.key_id, client_id=client(request, actor),
             auto_register_terms=actor.has("manage_vocabulary"),
+            workspace_path=context.workspace_path,
+            workspace_key=context.workspace_key,
         )
+        result["scope"] = context.snapshot()
         return result
 
     @app.post("/api/search")
@@ -549,6 +625,51 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             entity=entity, tag=tag,
             limit=min(limit, 500), detail=detail,
         )
+
+    @app.get("/api/closeouts")
+    def list_closeouts(
+        request: Request,
+        scope: Literal["visible", "all"] = "visible",
+        domain: str | None = None,
+        limit: int = 20,
+        before: str | None = None,
+        q: str | None = None,
+        workspace: str | None = None,
+        actor: Principal = Depends(require_read),
+    ):
+        context = request_scope(request, workspace)
+        if scope == "all":
+            if not actor.has("admin"):
+                raise ForbiddenError(
+                    "Cross-domain closeout timeline requires the admin scope; use scope=visible otherwise."
+                )
+            selected_domain = domain
+            domains = None
+        else:
+            selected_domain, domains = context.read_filter(domain)
+        result = service.store.list_closeout_entries(
+            domain=selected_domain,
+            domains=domains,
+            limit=min(max(limit, 1), 200),
+            before=before,
+            query=q,
+            detail=True,
+        )
+        result["scope_mode"] = scope
+        result["read_only"] = True
+        result["workspace_scope"] = context.snapshot()
+        if scope == "all":
+            service.store.audit(
+                actor_id=actor.key_id,
+                client_id=client(request, actor),
+                action="closeout.timeline",
+                resource_type="closeout",
+                resource_id="all",
+                result="success",
+                status_code=200,
+                detail={"scope": "all", "domain": selected_domain},
+            )
+        return result
 
     @app.get("/api/memories/{memory_id}")
     def get_memory(
@@ -1027,17 +1148,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if response is None:
             return JSONResponse(status_code=202, content={})
         return JSONResponse(content=response)
-
-    static_dir = settings.static_dir
-    if static_dir.is_dir():
-        app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
-
-    @app.get("/")
-    def dashboard():
-        target = static_dir / "admin.html"
-        if not target.is_file():
-            target = static_dir / "index.html"
-        return FileResponse(target)
 
     return app
 

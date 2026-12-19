@@ -100,6 +100,29 @@ CREATE TABLE IF NOT EXISTS memories (
     search_text TEXT NOT NULL DEFAULT ''
 );
 
+CREATE TABLE IF NOT EXISTS closeout_entries (
+    entry_id TEXT PRIMARY KEY,
+    memory_id TEXT NOT NULL,
+    domain TEXT NOT NULL,
+    entry_index INTEGER NOT NULL,
+    logged_at TEXT NOT NULL,
+    value TEXT NOT NULL,
+    detail_json TEXT NOT NULL DEFAULT '{}',
+    type TEXT NOT NULL DEFAULT 'INFERENCE',
+    client_id TEXT NOT NULL DEFAULT '',
+    source_id TEXT,
+    workspace_path TEXT,
+    workspace_key TEXT,
+    log_version INTEGER,
+    created_at TEXT NOT NULL,
+    UNIQUE(memory_id, entry_index),
+    FOREIGN KEY(memory_id) REFERENCES memories(memory_id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_closeout_logged ON closeout_entries(logged_at DESC, entry_id DESC);
+CREATE INDEX IF NOT EXISTS idx_closeout_domain_logged
+    ON closeout_entries(domain, logged_at DESC, entry_id DESC);
+
 CREATE INDEX IF NOT EXISTS idx_memories_type ON memories(type);
 CREATE INDEX IF NOT EXISTS idx_memories_status ON memories(status);
 CREATE INDEX IF NOT EXISTS idx_memories_category ON memories(category);
@@ -500,13 +523,14 @@ class MemoryStore:
         )
         connection.commit()
         self._ensure_meta_defaults(connection)
+        self._backfill_closeout_entries(connection)
         self._seed_vocabulary()
         self._seed_instruction_docs()
 
     def _ensure_meta_defaults(self, connection: sqlite3.Connection) -> None:
         defaults = {
-            "schema_version": "4",
-            "memory_protocol_version": "1.3",
+            "schema_version": "5",
+            "memory_protocol_version": "1.4",
             "system_name": "P-Memory",
             "initialized_at": now_iso(),
             "vocabulary_version": "1",
@@ -514,11 +538,11 @@ class MemoryStore:
         for key, value in defaults.items():
             connection.execute("INSERT OR IGNORE INTO meta(key, value) VALUES (?, ?)", (key, value))
         connection.execute(
-            "UPDATE meta SET value = '4' WHERE key = 'schema_version' AND value IN ('1', '2', '3', '')"
+            "UPDATE meta SET value = '5' WHERE key = 'schema_version' AND value IN ('1', '2', '3', '4', '')"
         )
         connection.execute(
-            "UPDATE meta SET value = '1.3' "
-            "WHERE key = 'memory_protocol_version' AND value IN ('1.0', '1.1', '1.2', '')"
+            "UPDATE meta SET value = '1.4' "
+            "WHERE key = 'memory_protocol_version' AND value IN ('1.0', '1.1', '1.2', '1.3', '')"
         )
         connection.commit()
 
@@ -1469,6 +1493,11 @@ class MemoryStore:
             "default_domain": DEFAULT_DOMAIN,
             "value_formats": list(VALUE_FORMATS),
             "dimensions": list(DIMENSIONS),
+            "categories": list(CATEGORIES),
+            "category_note": (
+                "category is a fixed candidate/key attribute and is not a vocabulary dimension; "
+                "key terms still bind to one category."
+            ),
             "domains": domains_payload,
             "terms": [self._term_payload(row) for row in rows],
             "counts": counts,
@@ -2540,6 +2569,171 @@ class MemoryStore:
             )
         return self.get_memory(memory_id)
 
+    def _backfill_closeout_entries(self, connection: sqlite3.Connection) -> None:
+        rows = connection.execute(
+            """SELECT memory_id, domain, value, type, source_ids, detail_json, updated_at
+               FROM memories
+               WHERE lower(entity) = lower(?) AND category = ? AND lower(key) = lower(?)""",
+            (CLOSEOUT_LOG_ENTITY, CLOSEOUT_LOG_CATEGORY, CLOSEOUT_LOG_KEY),
+        ).fetchall()
+        for row in rows:
+            detail = _loads(row["detail_json"], {})
+            entries = detail.get("entries") if isinstance(detail, dict) else None
+            if not isinstance(entries, list):
+                entries = []
+            if not entries:
+                legacy_detail = {
+                    key: value for key, value in (detail.items() if isinstance(detail, dict) else [])
+                    if key != "entries"
+                }
+                entries = [{
+                    "logged_at": row["updated_at"],
+                    "value": row["value"],
+                    "detail": legacy_detail,
+                    "type": row["type"],
+                    "client_id": "legacy",
+                }]
+            for entry_index, raw_entry in enumerate(entries, start=1):
+                if not isinstance(raw_entry, dict):
+                    continue
+                entry_value = str(raw_entry.get("value") or "").strip()
+                if not entry_value:
+                    continue
+                entry_detail = raw_entry.get("detail")
+                if not isinstance(entry_detail, dict):
+                    entry_detail = {}
+                entry_domain = str(raw_entry.get("domain") or row["domain"])
+                workspace_path = raw_entry.get("workspace_path")
+                workspace_key = raw_entry.get("workspace_key")
+                if workspace_path and not workspace_key:
+                    try:
+                        workspace_key = normalize_workspace_path(str(workspace_path))["key"]
+                    except ValueError:
+                        workspace_key = None
+                log_version = raw_entry.get("log_version")
+                try:
+                    log_version = int(log_version) if log_version is not None else None
+                except (TypeError, ValueError):
+                    log_version = None
+                self._insert_closeout_row(
+                    connection,
+                    memory_id=str(row["memory_id"]),
+                    domain=entry_domain,
+                    entry_index=entry_index,
+                    entry={
+                        "entry_id": str(raw_entry.get("entry_id") or new_id("log_")),
+                        "logged_at": str(raw_entry.get("logged_at") or row["updated_at"]),
+                        "value": entry_value,
+                        "detail": entry_detail,
+                        "type": str(raw_entry.get("type") or row["type"] or "INFERENCE"),
+                        "client_id": str(raw_entry.get("client_id") or "legacy"),
+                        "source_id": raw_entry.get("source_id"),
+                        "workspace_path": str(workspace_path) if workspace_path else None,
+                        "workspace_key": str(workspace_key) if workspace_key else None,
+                    },
+                    log_version=log_version,
+                )
+        connection.commit()
+
+    @staticmethod
+    def _closeout_entry_payload(row: sqlite3.Row, *, detail: bool = True) -> dict:
+        item = {
+            "entry_id": row["entry_id"],
+            "domain": row["domain"],
+            "memory_id": row["memory_id"],
+            "entry_index": int(row["entry_index"]),
+            "logged_at": row["logged_at"],
+            "value": row["value"],
+            "type": row["type"],
+            "client_id": row["client_id"],
+            "source_id": row["source_id"],
+            "workspace_path": row["workspace_path"],
+            "workspace_key": row["workspace_key"],
+            "log_version": row["log_version"],
+        }
+        if "memory_status" in row.keys():
+            item["memory_status"] = row["memory_status"]
+        if "memory_version" in row.keys():
+            item["memory_version"] = row["memory_version"]
+        if detail:
+            item["detail"] = _loads(row["detail_json"], {})
+        return item
+
+    def _insert_closeout_row(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        memory_id: str,
+        domain: str,
+        entry_index: int,
+        entry: dict,
+        log_version: int | None,
+    ) -> None:
+        connection.execute(
+            """INSERT INTO closeout_entries
+               (entry_id, memory_id, domain, entry_index, logged_at, value, detail_json,
+                type, client_id, source_id, workspace_path, workspace_key, log_version, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(memory_id, entry_index) DO NOTHING""",
+            (
+                str(entry.get("entry_id") or new_id("log_")),
+                memory_id,
+                normalize_domain(domain),
+                entry_index,
+                str(entry.get("logged_at") or now_iso()),
+                str(entry.get("value") or ""),
+                _json(entry.get("detail") or {}),
+                str(entry.get("type") or "INFERENCE"),
+                str(entry.get("client_id") or ""),
+                entry.get("source_id"),
+                entry.get("workspace_path"),
+                entry.get("workspace_key"),
+                log_version,
+                now_iso(),
+            ),
+        )
+
+    def _save_closeout_entry(
+        self,
+        *,
+        memory_id: str,
+        domain: str,
+        entry_index: int,
+        entry: dict,
+        log_version: int | None,
+    ) -> None:
+        with self.transaction() as connection:
+            self._insert_closeout_row(
+                connection,
+                memory_id=memory_id,
+                domain=domain,
+                entry_index=entry_index,
+                entry=entry,
+                log_version=log_version,
+            )
+
+    @staticmethod
+    def _closeout_metadata(
+        entry: dict,
+        *,
+        memory_id: str,
+        domain: str,
+        entry_index: int,
+        entry_count: int,
+        log_version: int,
+    ) -> dict:
+        return {
+            "entry_id": str(entry.get("entry_id") or ""),
+            "domain": domain,
+            "memory_id": memory_id,
+            "entry_index": entry_index,
+            "entry_count": entry_count,
+            "log_version": log_version,
+            "logged_at": entry.get("logged_at"),
+            "workspace_path": entry.get("workspace_path"),
+            "workspace_key": entry.get("workspace_key"),
+        }
+
     def add_candidate(
         self,
         *,
@@ -2559,6 +2753,8 @@ class MemoryStore:
         auto_register_terms: bool = True,
         importance: float | None = None,
         supersedes: str | None = None,
+        workspace_path: str | None = None,
+        workspace_key: str | None = None,
     ) -> dict:
         domain_id = normalize_domain(domain)
         if category not in CATEGORIES:
@@ -2619,12 +2815,16 @@ class MemoryStore:
         ).fetchall()
         if is_closeout_log:
             entry = {
+                "entry_id": new_id("log_"),
+                "domain": domain_id,
                 "logged_at": now_iso(),
                 "value": value.strip(),
                 "detail": dict(detail or {}),
                 "type": memory_type,
                 "client_id": client_id,
                 "source_id": source["source_id"],
+                "workspace_path": workspace_path,
+                "workspace_key": workspace_key,
             }
             if existing_rows:
                 existing_row = existing_rows[0]
@@ -2636,6 +2836,8 @@ class MemoryStore:
                     legacy_detail = {k: v for k, v in existing_detail.items() if k != "entries"}
                     if existing.get("value") or legacy_detail:
                         entries.append({
+                            "entry_id": new_id("log_"),
+                            "domain": existing.get("domain") or domain_id,
                             "logged_at": existing.get("updated_at"),
                             "value": existing.get("value") or "",
                             "detail": legacy_detail,
@@ -2643,6 +2845,8 @@ class MemoryStore:
                             "client_id": "legacy",
                             "source_ids": existing.get("source_ids") or [],
                         })
+                expected_version = int(existing.get("version") or 0) + 1
+                entry["log_version"] = expected_version
                 entries.append(entry)
                 merged_tags = list(dict.fromkeys([*existing.get("tags", []), *tags]))
                 merged_sources = list(dict.fromkeys([*existing.get("source_ids", []), *source_ids]))
@@ -2662,10 +2866,26 @@ class MemoryStore:
                     source_ids=merged_sources,
                     event="APPEND",
                 )
+                self._save_closeout_entry(
+                    memory_id=existing["memory_id"],
+                    domain=domain_id,
+                    entry_index=len(entries),
+                    entry=entry,
+                    log_version=int(updated["version"]),
+                )
                 updated["candidate_status"] = "APPENDED"
                 updated["merged_source_id"] = source["source_id"]
                 updated["log_entry_count"] = len(entries)
+                updated["closeout"] = self._closeout_metadata(
+                    entry,
+                    memory_id=existing["memory_id"],
+                    domain=domain_id,
+                    entry_index=len(entries),
+                    entry_count=len(entries),
+                    log_version=int(updated["version"]),
+                )
                 return updated
+            entry["log_version"] = 1
             detail = {
                 "log_type": "task_closeout",
                 "entry_count": 1,
@@ -2678,9 +2898,24 @@ class MemoryStore:
                 tags=tags, valid_from=None, valid_until=None,
                 actor_id=actor_id, client_id=client_id,
             )
+            self._save_closeout_entry(
+                memory_id=created["memory_id"],
+                domain=domain_id,
+                entry_index=1,
+                entry=entry,
+                log_version=int(created["version"]),
+            )
             created["candidate_status"] = "CREATED"
             created["merged_source_id"] = source["source_id"]
             created["log_entry_count"] = 1
+            created["closeout"] = self._closeout_metadata(
+                entry,
+                memory_id=created["memory_id"],
+                domain=domain_id,
+                entry_index=1,
+                entry_count=1,
+                log_version=int(created["version"]),
+            )
             return created
         normalized_value = normalize_value(value)
         duplicate = next((row for row in existing_rows if normalize_value(row["value"]) == normalized_value), None)
@@ -3225,6 +3460,61 @@ class MemoryStore:
             f"SELECT * FROM memories{where} ORDER BY updated_at DESC LIMIT ?", (*params, limit)
         ).fetchall()
         return [self._memory_payload(row, detail=detail) for row in rows]
+
+    def list_closeout_entries(
+        self,
+        *,
+        domain: str | None = None,
+        domains: list[str] | None = None,
+        limit: int = 20,
+        before: str | None = None,
+        query: str | None = None,
+        detail: bool = True,
+    ) -> dict:
+        bounded_limit = max(1, min(int(limit), 200))
+        clauses: list[str] = []
+        params: list[Any] = []
+        domain_filter = _normalize_domains(domains)
+        if domain_filter:
+            placeholders = ", ".join("?" for _ in domain_filter)
+            clauses.append(f"ce.domain IN ({placeholders})")
+            params.extend(domain_filter)
+        elif domain:
+            clauses.append("ce.domain = ?")
+            params.append(normalize_domain(domain))
+        if before:
+            clauses.append("ce.logged_at < ?")
+            params.append(normalize_time(before, "before"))
+        normalized_query = str(query or "").strip().lower()
+        if normalized_query:
+            escaped = (
+                normalized_query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            )
+            pattern = f"%{escaped}%"
+            clauses.append(
+                "(lower(ce.value) LIKE ? ESCAPE '\\' OR lower(ce.detail_json) LIKE ? ESCAPE '\\')"
+            )
+            params.extend([pattern, pattern])
+        where = " WHERE " + " AND ".join(clauses) if clauses else ""
+        rows = self.connection().execute(
+            f"""SELECT ce.*, m.status AS memory_status, m.version AS memory_version
+                FROM closeout_entries ce
+                JOIN memories m ON m.memory_id = ce.memory_id
+                {where}
+                ORDER BY ce.logged_at DESC, ce.entry_index DESC, ce.entry_id DESC
+                LIMIT ?""",
+            (*params, bounded_limit + 1),
+        ).fetchall()
+        has_more = len(rows) > bounded_limit
+        selected = rows[:bounded_limit]
+        entries = [self._closeout_entry_payload(row, detail=detail) for row in selected]
+        return {
+            "count": len(entries),
+            "limit": bounded_limit,
+            "has_more": has_more,
+            "next_before": selected[-1]["logged_at"] if has_more and selected else None,
+            "entries": entries,
+        }
 
     def active_memory_count(self, *, domains: list[str] | None = None) -> int:
         domain_filter = _normalize_domains(domains)

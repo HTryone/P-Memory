@@ -155,7 +155,17 @@ def main() -> int:
             check(health["status"] == "healthy" and health["fts5"] == "ok", "health and FTS5")
             check(health["stats"]["memory_count"] == 0, "clean production-like database")
             bootstrap = client.get("/api/bootstrap").json()
-            check(len(bootstrap["tools"]) == 21 and bootstrap["system"] == "P-Memory", "bootstrap protocol")
+            check(len(bootstrap["tools"]) == 23 and bootstrap["system"] == "P-Memory", "bootstrap protocol")
+            openapi = client.get("/openapi.json").json()
+            candidate_body = openapi["paths"]["/api/memories/candidates"]["post"]["requestBody"]
+            schema_name = candidate_body["content"]["application/json"]["schema"]["$ref"].rsplit("/", 1)[-1]
+            candidate_schema = openapi["components"]["schemas"][schema_name]
+            check(
+                "USER_PROFILE" in candidate_schema["properties"]["category"]["enum"]
+                and "/api/closeouts" in openapi["paths"]
+                and "/api/scope" in openapi["paths"],
+                "OpenAPI candidate schema and closeout/scope endpoints",
+            )
             check(
                 bool(bootstrap["onboarding"]["first_connect_checklist"])
                 and bool(bootstrap["onboarding"]["workflows"]["write_memory"])
@@ -182,8 +192,8 @@ def main() -> int:
                 and any(term["canonical_name"] == "user" for term in bootstrap["vocabulary"]["terms"]),
                 "bootstrap vocabulary",
             )
-            dashboard = client.get("/")
-            check(dashboard.status_code == 200 and "P-Memory 管理台" in dashboard.text, "admin dashboard")
+            check(client.get("/").status_code == 404, "management UI removed")
+            check(client.get("/static/admin.html").status_code == 404, "static management UI removed")
             unauthorized = client.get("/api/health", headers={"X-API-Key": ""})
             check(unauthorized.status_code == 401, "unauthorized rejected")
 
@@ -304,6 +314,14 @@ def main() -> int:
                 business_note["candidate_status"] == "CREATED"
                 and business_note["domain"] == "e2e-space",
                 "bound workspace writes to its business domain by default",
+            )
+            resolved_scope = client.get(
+                "/api/scope", params={"workspace": workspace_one}
+            ).json()
+            check(
+                resolved_scope["binding_domain"] == "e2e-space"
+                and resolved_scope["default_write_domain"] == "e2e-space",
+                "scope can be resolved before writing",
             )
             workspace_search = client.post("/api/search", json={
                 "workspace": workspace_one, "query": "E2E 工作区隔离", "limit": 20,
@@ -449,7 +467,7 @@ def main() -> int:
         initialized = client_a.rpc("initialize", {"protocolVersion": "2025-06-18", "clientInfo": {"name": "e2e-a", "version": "1.0"}})
         check(initialized["result"]["serverInfo"]["name"] == "pmemory", "MCP stdio initialize")
         tools = client_a.rpc("tools/list")
-        check(len(tools["result"]["tools"]) == 21, "MCP tools/list")
+        check(len(tools["result"]["tools"]) == 23, "MCP tools/list")
         instruction_error, instruction_doc = client_a.tool("memory_get_instruction", {"doc_key": "client-onboarding"})
         check(
             not instruction_error and instruction_doc["doc_key"] == "client-onboarding"
@@ -524,6 +542,31 @@ def main() -> int:
             and log2["detail"]["entries"][0]["value"] == "E2E 第一批任务完成",
             "MCP closeout log appends with version history",
         )
+        check(
+            log1["closeout"]["domain"] == "general"
+            and log1["closeout"]["memory_id"] == log1["memory_id"]
+            and log2["closeout"]["log_version"] == 2
+            and bool(log2["closeout"]["logged_at"]),
+            "MCP closeout response carries domain, memory_id, time and log version",
+        )
+        error_timeline, closeout_timeline = client_a.tool(
+            "memory_closeout_timeline", {"scope": "all", "limit": 20}
+        )
+        check(
+            error_timeline and closeout_timeline["error"]["code"] == "FORBIDDEN",
+            "MCP cross-domain closeout timeline requires admin",
+        )
+        with httpx.Client(base_url=base, timeout=15.0, headers=admin_headers) as timeline_client:
+            timeline_response = timeline_client.get(
+                "/api/closeouts", params={"scope": "all", "limit": 20}
+            )
+        check(
+            timeline_response.status_code == 200
+            and timeline_response.json()["count"] >= 2
+            and {"E2E 第一批任务完成", "E2E 第二轮部署完成"}
+            <= {entry["value"] for entry in timeline_response.json()["entries"]},
+            "cross-domain closeout timeline returns independent entries",
+        )
 
         with httpx.Client(base_url=base, timeout=15.0, headers=admin_headers) as client:
             revoked = client.delete(f"/api/keys/{key_a['record']['key_id']}")
@@ -542,7 +585,7 @@ def main() -> int:
             check(health_after["status"] == "healthy" and health_after["fts5"] == "ok", "health after restart")
             boot_after = client.get("/api/bootstrap").json()
             check(
-                boot_after["schema_version"] == "4"
+                boot_after["schema_version"] == "5"
                 and any(term["canonical_name"] == "favorite_editor" for term in boot_after["vocabulary"]["terms"]),
                 "vocabulary persisted after restart",
             )

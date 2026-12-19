@@ -19,7 +19,7 @@ GLOBAL_MEMORY_INSTRUCTIONS = """# P-Memory 全局长期记忆（记忆库自动�
 ## 全局规则自动更新（接入后立即执行）
 
 - `memory_bootstrap.global_rules_sync` 给出当前 `global-memory` 版本、校验值、托管块标记、本机安装器和可直接执行的 `command`。接入后如客户端有可写的全局规则文件，立即运行一次该命令；脚本幂等且会自动保留 `.pmemory.bak`，只替换 `<!-- P-MEMORY:GLOBAL:START -->` 与 `<!-- P-MEMORY:GLOBAL:END -->` 之间的内容。
-- 已知预设会自动定位 `codex-desktop -> ~/.codex/AGENTS.md`、`generic-ai -> ~/.dsh/AGENTS.md`、`claude-desktop -> ~/.claude/CLAUDE.md`；未知客户端使用 `fallback_command` 并传自己的 `--target`。Codex、DSH、Claude 等受信任本机 AI 共用 `.secrets/client-keys.txt` 中唯一的 `shared-ai` admin Key，各自仍用独立 `client_id` 标识；只有分享给外部人员或设备时才单独签发低权限 Key，管理台 Key 单独保留。禁止覆盖托管块之外的任何规则，也禁止输出或写入 API Key。
+- 已知预设会自动定位 `codex-desktop -> ~/.codex/AGENTS.md`、`generic-ai -> ~/.dsh/AGENTS.md`、`claude-desktop -> ~/.claude/CLAUDE.md`；未知客户端使用 `fallback_command` 并传自己的 `--target`。Codex、DSH、Claude 等受信任本机 AI 共用 `.secrets/client-keys.txt` 中唯一的 `shared-ai` admin Key，各自仍用独立 `client_id` 标识；只有分享给外部人员或设备时才单独签发低权限 Key。禁止覆盖托管块之外的任何规则，也禁止输出或写入 API Key。
 - 服务重启/升级时启动脚本还会自动执行 `--sync-known --provision-key`，同步本机所有已安装的已知客户端；缺少 Key、旧 Key 失效或受管 `shared-ai` 仍为低权限时，脚本为当前默认本机实例签发/替换 admin Key，先验证新 Key 再原子切换并撤销旧 Key，绝不打印或写入日志。客户端自更新与服务端同步都是幂等的，可同时启用。
 - 若目标路径、权限、Shell 或文件工具不可用，必须如实报告当前期望的版本/校验值与命令，不能声称全局规则已经更新；本会话仍以 bootstrap 返回的 `global_instructions.text` 为准继续工作。
 
@@ -66,8 +66,8 @@ GLOBAL_MEMORY_INSTRUCTIONS = """# P-Memory 全局长期记忆（记忆库自动�
 ## 纠错、冲突与权限
 
 - 内容/重要度写错用 `memory_update`（保留版本，可 `memory_restore` 回滚）；`entity/category/key/domain/type` 写错用 `memory_reclassify`；重复用 `memory_merge` 或 `memory_maintenance`；过时用 `memory_archive`；删除用 REST `DELETE /api/memories/{id}`。
-- 只执行 `bootstrap.permissions.can` 允许的操作；`CONFLICT_CREATED`、待审词条、越权操作不要绕过或重复硬写，说明冲突/原因，由用户在管理台 `http://127.0.0.1:8787/` 处理。
-- 不输出、不记录、不提交任何 API Key；所有受信任本机 AI 客户端共用唯一的 `shared-ai` admin Key，并保留各自的 client_id；只有外部分享才使用独立低权限 Key，管理台 Key 单独保留。
+- 只执行 `bootstrap.permissions.can` 允许的操作；`CONFLICT_CREATED`、待审词条、越权操作不要绕过或重复硬写，说明冲突/原因，并通过对应 MCP/REST 接口处理。
+- 不输出、不记录、不提交任何 API Key；所有受信任本机 AI 客户端共用唯一的 `shared-ai` admin Key，并保留各自的 client_id；只有外部分享才使用独立低权限 Key。
 
 ## 更多规范（按需获取）
 
@@ -80,7 +80,7 @@ CLIENT_ONBOARDING_INSTRUCTIONS = """# P-Memory 客户端自助接入（记忆库
 
 ## 1. 一次接入
 
-1. 服务地址 `http://127.0.0.1:8787`（默认仅本机）；Codex、DSH、Claude 等受信任本机 AI 客户端共用 `.secrets/client-keys.txt` 中唯一的 `shared-ai=` admin Key（最高权限），通过各自的 `PMEMORY_CLIENT_ID`/`X-Client-Id` 保留审计身份；只有分享给外部人员或设备时才使用单独的低权限 Key，管理员控制台 Key 单独保留。安装器会自动把当前 `shared-ai` 同步到已知 Codex/DSH 凭据位置、把低权限 `shared-ai` 自动升级为 admin，并撤销旧分散 AI Key。用户只需第一次说“接入 P-Memory”或“使用 P-Memory 记忆库”，即视为授权 AI 自动完成 bootstrap、全局规则自更新、注册与后续使用；托管块写入后即成为永久默认，以后每个新会话自动运行，不再要求用户重复提及或逐步确认。
+1. 服务地址 `http://127.0.0.1:8787`（默认仅本机）；Codex、DSH、Claude 等受信任本机 AI 客户端共用 `.secrets/client-keys.txt` 中唯一的 `shared-ai=` admin Key（最高权限），通过各自的 `PMEMORY_CLIENT_ID`/`X-Client-Id` 保留审计身份；只有分享给外部人员或设备时才使用单独的低权限 Key。安装器会自动把当前 `shared-ai` 同步到已知 Codex/DSH 凭据位置、把低权限 `shared-ai` 自动升级为 admin，并撤销旧分散 AI Key。用户只需第一次说“接入 P-Memory”或“使用 P-Memory 记忆库”，即视为授权 AI 自动完成 bootstrap、全局规则自更新、注册与后续使用；托管块写入后即成为永久默认，以后每个新会话自动运行，不再要求用户重复提及或逐步确认。
 2. 有 MCP 时配置 stdio 桥接：`python -m pmemory.mcp_stdio`，环境变量 `PMEMORY_URL`、`PMEMORY_API_KEY`（读 `shared-ai`，绝不打印）、`PMEMORY_CLIENT_ID`、`PYTHONPATH=D:\\P-Memory`。桥接默认把真实进程 cwd（或 `--workspace`/`PMEMORY_WORKSPACE`）编码后作为 `X-P-Memory-Workspace` 自动上报；客户端复用单一连接时，每次工具调用传绝对路径 `workspace`。`PMEMORY_DOMAIN`/`--domain` 或 HTTP 头 `X-P-Memory-Domain` 只用于显式兼容/覆盖，不要把全局桥接 cwd 固定为 `D:\\P-Memory`。REST 可在 query/body 传 `workspace`，也可走 HTTP JSON-RPC `POST /mcp`。
 3. 新会话第一件事：调用 `memory_bootstrap`（或 `GET /api/bootstrap`）；返回已包含 `domain_scope`、`onboarding`、`permissions`、有界 `vocabulary`/`compact_index`、`context_budget`、`global_instructions`、`instruction_docs`、`tools`、`read_rules`、`global_rules_sync`。默认工作上下文有硬预算；词表定义/示例和更深记忆按需读取。
 4. 按 `global_rules_sync.command` 立即幂等更新全局规则托管块；再检查 `domain_scope.state`：`bound` 直接进入任务，`unbound` 先调用 `memory_bind_workspace` 绑定当前绝对工作区，`unscoped` 先传绝对 `workspace` 或显式 `domain`。随后 `memory_register_client` 注册，并按 `compact_index` 与 `memory_search` 使用记忆。
@@ -108,11 +108,12 @@ CLIENT_ONBOARDING_INSTRUCTIONS = """# P-Memory 客户端自助接入（记忆库
 ## 业务隔离与范围
 
 - `domain_scope.state=bound`：只允许绑定业务域和 `general`；省略 `domain` 写入绑定域，跨业务内容显式写 `general`，其他业务域拒绝。`unbound`：只允许显式 `general`，业务读写前先 `memory_bind_workspace`；`explicit`：显式域兼容/覆盖；`unscoped`：旧客户端宽读，但写入必须提供绝对 `workspace` 或显式 `domain`。任何场景都不再隐式写入 `general`。
+- 写入前不确定归属时调用 `memory_get_scope`（REST `GET /api/scope`）；写入返回的 `scope` 与 HTTP `X-P-Memory-Workspace-Binding` / `X-P-Memory-Write-Domain` 头给出实际落域。
 - 新业务不需要改代码：`memory_bind_workspace` 由 `manage_vocabulary`/admin 绑定当前工作区到已有域，或用 `domain_name`/`domain_description` 自动创建并绑定新域，核心收尾词条会一并生成；之后再按正常流程提议缺失的 entity/key。工作区禁止绑定 `general`，改绑需要 `force=true`。
 
 ## 5. 任务收尾日志（强制）
 
-任务完成、部署结束、批次完成、受阻/暂停或最终回复前，必须调用 `memory_add_candidate` 追加 `domain=当前业务域`、`entity=task`、`category=EVENTS`、`key=task_closeout_log`、`type=INFERENCE`、`tags` 至少含 `日志` 的收尾日志。它是系统运行规范，不是用户偏好；服务端会把多条记录追加到同一条日志记忆并保留版本，不产生同 key 冲突。`value` 写一行结果，`detail` 写日期、状态、改动、验证、提交、部署、未完成项和下一步。禁止另建本地任务/部署/进度日志文件或重复 Markdown；服务自身进程日志除外。
+任务完成、部署结束、批次完成、受阻/暂停或最终回复前，必须调用 `memory_add_candidate` 追加 `domain=当前业务域`、`entity=task`、`category=EVENTS`、`key=task_closeout_log`、`type=INFERENCE`、`tags` 至少含 `日志` 的收尾日志。它是系统运行规范，不是用户偏好；服务端会把多条记录追加到同一条日志记忆并保留版本，并把每条任务另存为独立 closeout 条目，不产生同 key 冲突。`value` 写一行结果，`detail` 写日期、状态、改动、验证、提交、部署、未完成项和下一步。返回的 `closeout` 固定带 `domain`、`memory_id`、`entry_id`、`logged_at`；翻历史用 `memory_closeout_timeline`（`scope=visible|all`）。禁止另建本地任务/部署/进度日志文件或重复 Markdown；服务自身进程日志除外。
 
 ## 6. 验收
 
@@ -129,7 +130,7 @@ P-Memory 采用“系统核心固定 + 业务词表由数据库维护”的两�
 
 ## 分层与命名
 
-- 系统固定：`category`（17 类）、`type`（`FACT/PREFERENCE/GOAL/INFERENCE/UNKNOWN`）、`status`、权限 scope。
+- 系统固定：`category`（17 类）、`type`（`FACT/PREFERENCE/GOAL/INFERENCE/UNKNOWN`）、`status`、权限 scope。`category` 不是 vocabulary dimension；它由候选请求和 key 词条共同声明，REST 写入用 `CandidateRequest` OpenAPI schema 的固定枚举，词表接口也会返回 `categories`。
 - 业务词表：`domain` 业务域、`entity`、`key`（必须绑定 category）、`tag`。每个 ACTIVE 域以及新激活业务域都会自动预置收尾日志核心词：`entity=task`、`key=task_closeout_log`（`EVENTS`）、`tag=日志`；AI 无需为常规任务日志重复提议。
 - `domain`：2～40 位小写字母开头，只含 `a-z0-9_-`；`general` 固定为跨业务共享域，工作区不能绑定它。`bootstrap.default_domain` 仅在 bound/explicit 时有值，unbound/unscoped 为 `null`。
 - 业务隔离：每个业务一个 domain。桥接自动上报工作区，服务按 `workspace_bindings` 最长前缀匹配；bound 后只能读写该域与 `general`。新业务用 `memory_bind_workspace` 绑定已有域或创建新域并自动补齐收尾词条，无需改代码或 MCP 配置。
@@ -159,7 +160,7 @@ P-Memory 采用“系统核心固定 + 业务词表由数据库维护”的两�
 - 合并：`POST /api/vocabulary/terms/{term_id}/merge`；源词条变为 DEPRECATED 并指向目标，源名/别名并入目标，旧记忆自动改用目标标准名。
 - 弃用：`POST /api/vocabulary/terms/{term_id}/deprecate`；只标记状态，不物理删除，已有记忆保留可检索。
 - 审批：`approve` / `reject`（REST 或 `memory_review_term`）；所有操作写审计并递增 `vocabulary_version`。
-- 管理台：`http://127.0.0.1:8787/` 的“词表与归类”面板支持查看/审核/改名/合并/弃用/新建业务域/提议新词，以及重新归类记忆。
+- 词表查看、审核、改名、合并、弃用、提议、工作区绑定与记忆重新归类均通过 MCP/REST 完成，服务不提供管理后台。
 
 ## 旧数据兼容
 
@@ -174,7 +175,7 @@ MEMORY_MIGRATION_INSTRUCTIONS = """# P-Memory 记忆迁移规范（记忆库托�
 
 1. 确认服务运行：`GET http://127.0.0.1:8787/healthz` 返回 `status: ok`。
 2. 检查 `bootstrap.domain_scope`：`unbound` 先用 `memory_bind_workspace` 绑定当前工作区；`unscoped` 先提供绝对 `workspace` 或显式 `domain`，不得因省略域落入 `general`。
-3. 备份：`D:\\P-Memory\\scripts\\backup.ps1` 或管理台“创建加密备份”。
+3. 备份：`D:\\P-Memory\\scripts\\backup.ps1`、CLI `pmemory backup create` 或 REST `POST /api/backup`。
 4. 执行迁移的受信任本机 AI 使用共享 `shared-ai` admin Key；只有外部分享才签发低权限 Key，不得把本机 AI 降成低权限。
 5. 对 AI 说：调用 `memory_bootstrap`，再调用 `memory_get_instruction(doc_key="memory-migration")`，按本规范执行迁移。
 
@@ -203,7 +204,7 @@ MEMORY_MIGRATION_INSTRUCTIONS = """# P-Memory 记忆迁移规范（记忆库托�
 - 写入前先 `memory_search` 查重。
 - 纠偏已混入 `general` 的项目专属记忆时，先只读列出目标域、理由与 memory_id；用户确认后走版本化 `memory_reclassify` 迁入目标业务域，保留旧分类和版本历史，不直接改库。
 - 相同 `domain + entity + category + key` 且值相同：自动 `DUPLICATE_MERGED`，不新建。
-- 值不同：同身份且 type 等级更高，或同等级且 confidence 不低于旧值的候选自动 `AUTO_UPDATED`/`SUPERSEDE`，旧值保留在版本历史；只有更弱或不可比的分歧才返回 `CONFLICT_CREATED`。冲突把 `conflict_id` 报告给用户在管理台 accept/reject，不要反复硬写。
+- 值不同：同身份且 type 等级更高，或同等级且 confidence 不低于旧值的候选自动 `AUTO_UPDATED`/`SUPERSEDE`，旧值保留在版本历史；只有更弱或不可比的分歧才返回 `CONFLICT_CREATED`。冲突通过 `POST /api/conflicts/{id}/resolve` 处理，不要反复硬写。
 - 候选返回 PENDING 时不要重复提交同一批。
 
 ## 安全与每批验收
@@ -229,7 +230,7 @@ CORRECTION_GUIDE_INSTRUCTIONS = """# P-Memory 写错记忆后的纠错规范（�
 | 内容过期或不再使用 | `memory_archive`（`ARCHIVED`/`EXPIRED`） | `manage_memory` | 新版本，历史保留 |
 | 单条写错要删除 | `DELETE /api/memories/{id}?hard=false` | `manage_memory` | 逻辑删除 `DELETED`，版本/来源保留 |
 | 彻底清除敏感误写 | `DELETE /api/memories/{id}?hard=true&purge_sources=true` | `manage_memory` | 永久删除，不可恢复 |
-| 候选值冲突 | 管理台 accept/reject 或 `POST /api/conflicts/{id}/resolve` | `manage_memory` | accept 生成 `CONFLICT_ACCEPT`，reject 仅关闭冲突 |
+| 候选值冲突 | `POST /api/conflicts/{id}/resolve` | `manage_memory` | accept 生成 `CONFLICT_ACCEPT`，reject 仅关闭冲突 |
 
 ## 重新归类与词表
 
@@ -237,7 +238,7 @@ CORRECTION_GUIDE_INSTRUCTIONS = """# P-Memory 写错记忆后的纠错规范（�
 - `domain` 变更也受作用域约束：bound/unbound 请求只能迁入当前可见域（绑定业务域与 `general`）；跨业务纠偏需在目标工作区或明确授权的无作用域管理入口执行。迁移前先 dry-run，再次用 `memory_reclassify` 并保留版本历史。
 - 重新归类会在同一事务重算关联来源的 `domain`：只被单一域引用时归属该域，仍被多个域引用或无引用时保持 `NULL`，避免迁入业务域后看不到证据，或把项目专属来源继续暴露给旧域。
 - 词条改名/合并会自动把现有记忆重新归类并保留 `RECLASSIFY` 版本；详见 `memory_get_instruction("vocabulary-guide")`。
-- MCP 没有 delete 工具；删除用 REST `DELETE /api/memories/{id}`。管理台 `http://127.0.0.1:8787/` 可直接编辑、重新归类、合并、归档、恢复与逻辑/彻底删除。
+- MCP 没有 delete 工具；删除用 REST `DELETE /api/memories/{id}`。更新、重新归类、合并、归档与恢复使用对应的 MCP 工具或 REST 接口；服务不提供管理后台。
 
 ## 安全边界
 

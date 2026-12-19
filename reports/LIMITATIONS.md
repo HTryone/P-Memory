@@ -10,7 +10,6 @@
 - 主数据库、来源正文、`.secrets/client-keys.txt` 为本地明文文件，依赖 Windows 账户权限/磁盘加密；只有备份文件加密。
 - 限流为进程内内存实现，重启清零；认证失败限流信任 `X-Forwarded-For`，不可将后端端口直接暴露给不可信客户端。
 - 审计日志与历史在同一个 SQLite 中，非防篡改 WORM；普通成功读取不逐条审计。
-- 管理台通过 API Key 操作，无独立登录、2FA、CSRF 会话；Key 仅保存在页面内存。
 - 客户端注册为自报身份，不是硬件绑定或远程证明。
 
 ## 记忆与检索
@@ -40,7 +39,7 @@
 
 ## MCP 与运维
 
-- MCP 共 21 个工具；删除、批量修改、冲突裁决、Key/备份/索引管理仍主要走 REST/管理台/CLI。
+- MCP 共 23 个工具；删除、批量修改、冲突裁决、Key/备份/索引管理仍主要走 REST/CLI。
 - HTTP MCP 为 JSON-RPC POST 适配器，不支持 SSE、resources/prompts 等全部 MCP 能力；推荐 `python -m pmemory.mcp_stdio`。
 - stdio 桥接当前依赖 `--workspace` / `PMEMORY_WORKSPACE` / 进程真实 cwd，不处理动态 MCP `roots/list`；固定 cwd 或共享连接必须每次传绝对 `workspace`。路径为词法规范化与大小写归一，不解析 symlink/junction 的目标别名。
 - 无内置定时备份/异地复制/告警；`backup.key` 与 `issued-keys.json` 不在数据库备份中，需离线单独保存。

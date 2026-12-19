@@ -84,10 +84,6 @@ class Settings:
     def credentials_path(self) -> Path:
         return self.secrets_dir / "issued-keys.json"
 
-    @property
-    def static_dir(self) -> Path:
-        return Path(__file__).resolve().parent / "static"
-
     def ensure_dirs(self) -> None:
         for directory in (self.data_dir, self.backup_dir, self.secrets_dir, self.logs_dir, self.run_dir):
             directory.mkdir(parents=True, exist_ok=True)
