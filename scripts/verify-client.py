@@ -62,6 +62,8 @@ def main() -> int:
         assert bootstrap["system"] == "P-Memory"
         assert bootstrap["onboarding"]["first_connect_checklist"], "onboarding checklist missing"
         assert bootstrap["onboarding"]["workflows"]["write_memory"], "write workflow missing"
+        assert bootstrap["onboarding"]["workflows"].get("closeout_log"), "closeout log workflow missing"
+        assert any(rule.startswith("CLOSEOUT LOG") for rule in bootstrap.get("read_rules") or []), "closeout log rule missing"
         assert "vocabulary" in bootstrap and "domains" in bootstrap["vocabulary"], "vocabulary missing"
         assert isinstance(bootstrap.get("compact_index"), list), "compact_index not default-loaded"
         assert bootstrap.get("compact_index_count") == len(bootstrap["compact_index"]), "compact_index count mismatch"
@@ -69,6 +71,7 @@ def main() -> int:
         global_doc = bootstrap.get("global_instructions") or {}
         assert global_doc.get("doc_key") == "global-memory", "global_instructions missing"
         assert "memory_bootstrap" in str(global_doc.get("text") or ""), "global_instructions text invalid"
+        assert "task_closeout_log" in str(global_doc.get("text") or ""), "closeout log missing from global instructions"
         assert any(doc.get("doc_key") == "global-memory" for doc in bootstrap.get("instruction_docs") or []), "instruction_docs missing"
         assert len(bootstrap["tools"]) >= 19, "new tools missing"
         print(
@@ -82,6 +85,7 @@ def main() -> int:
         )
         print(
             f"PASS onboarding: checklist={len(bootstrap['onboarding']['first_connect_checklist'])} "
+            f"version={bootstrap['onboarding']['version']} "
             f"workflows={','.join(sorted(bootstrap['onboarding']['workflows'].keys()))}"
         )
         print(

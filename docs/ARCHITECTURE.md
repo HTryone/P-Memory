@@ -60,7 +60,7 @@ data/pmemory.sqlite3
 
 每次状态变化插入一行：`version_id`、`memory_id`、`version`、`event`、`reason`、`snapshot`（完整记忆快照 JSON，含 detail/source_ids/tags/时间）、`snapshot_sha256`、`created_at`、`actor_id`（执行 Key）、`client_id`。`UNIQUE(memory_id, version)`。
 
-事件类型：`ADD`、`UPDATE`、`MERGE_SOURCE`（重复候选合并来源）、`MERGE`（管理员合并主记忆）、`CONFLICT_ACCEPT`、`RESTORE`、`RECLASSIFY`、`BATCH_UPDATE`、`DELETE`。
+事件类型：`ADD`、`UPDATE`、`APPEND`（任务收尾日志追加）、`MERGE_SOURCE`（重复候选合并来源）、`MERGE`（管理员合并主记忆）、`CONFLICT_ACCEPT`、`RESTORE`、`RECLASSIFY`、`BATCH_UPDATE`、`DELETE`。
 
 `restore_version` 会读取指定版本快照，将 `value/detail/status/confidence/tags/source_ids` 写回并生成一个新的版本（事件 `RESTORE`），不会删除中间历史。
 
@@ -109,7 +109,8 @@ SQLite 默认 `unicode61` 不会切分中文词，因此 P-Memory 在写入 `sea
 
 1. 校验必填字段、分类、类型、置信度、来源是否存在；若 `type=FACT` 且 `confidence<0.95`，降级为 `INFERENCE`。
 2. 将候选摘要写入一条 `message` 来源（`metadata.candidate=true`），并与调用方提供的 `source_ids` 合并去重。
-3. 查找同 `entity`（忽略大小写）、同 `category`、同 `key`（忽略大小写）的 `ACTIVE` 记忆：
+3. 标准收尾日志身份 `task / EVENTS / task_closeout_log` 走原生追加：首次 `ADD`，后续把条目追加到 `detail.entries` 并生成 `APPEND` 版本，跳过普通同 key 冲突判定；`type` 固定为 `INFERENCE` 且自动补 `日志` tag。各 ACTIVE 域和新激活域自动预置这三个核心词条。
+4. 其他候选查找同 `entity`（忽略大小写）、同 `category`、同 `key`（忽略大小写）的 `ACTIVE` 记忆：
    - 若存在归一化 value 相同者：合并新来源、标签，并用候选 detail 补齐现有 detail 缺失字段（现有字段优先）；调用 `update_memory(event="MERGE_SOURCE")` 生成新版本，返回 `candidate_status=DUPLICATE_MERGED`。
    - 若存在但 value 不同：不覆盖原记忆，创建 `OPEN` 冲突，返回 `candidate_status=CONFLICT_CREATED`、`memory_id`（原记忆）、`source_id`、`conflict`。
    - 若不存在：创建新记忆（`ADD`），返回 `candidate_status=CREATED`。
@@ -134,7 +135,7 @@ SQLite 默认 `unicode61` 不会切分中文词，因此 P-Memory 在写入 `sea
 备份文件 `backups/pmemory-<UTC时间戳>.sqlite3.enc` 是 Fernet 密文，解密后为 canonical JSON：
 
 ```json
-{"manifest": {"format":"pmemory-backup","format_version":1,"created_at":"...","system_version":"0.2.0","schema_version":"2","database_filename":"...","database_sha256":"...","include_secrets":false,"credentials_included":false,"encrypted_file":"...","encrypted_sha256":"..."}, "database": "<SQLite 文件字节的 hex>"}
+{"manifest": {"format":"pmemory-backup","format_version":1,"created_at":"...","system_version":"0.2.1","schema_version":"2","database_filename":"...","database_sha256":"...","include_secrets":false,"credentials_included":false,"encrypted_file":"...","encrypted_sha256":"..."}, "database": "<SQLite 文件字节的 hex>"}
 ```
 
 旁边 `.manifest.json` 保存明文清单（含数据库 SHA-256、密文 SHA-256）。备份不包含 `.secrets/issued-keys.json` 与 `.secrets/backup.key`。默认保留最近 30 份（`PMEMORY_BACKUP_RETENTION`）。

@@ -113,8 +113,19 @@ def test_http_auth_search_backup_restore() -> None:
         assert isinstance(bootstrap["compact_index"], list)
         assert bootstrap["global_instructions"]["doc_key"] == "global-memory"
         assert "memory_bootstrap" in bootstrap["global_instructions"]["text"]
+        assert "任务收尾与日志（强制）" in bootstrap["global_instructions"]["text"]
         assert bootstrap["onboarding"]["first_connect_checklist"]
+        assert bootstrap["onboarding"]["version"] == "1.2"
+        assert bootstrap["onboarding"]["workflows"]["closeout_log"]
+        assert any(rule.startswith("CLOSEOUT LOG") for rule in bootstrap["read_rules"])
         assert bootstrap["vocabulary"]["default_domain"] == "general"
+        assert {
+            ("entity", "task"), ("key", "task_closeout_log"), ("tag", "日志")
+        } <= {
+            (term["dimension"], term["canonical_name"])
+            for term in bootstrap["vocabulary"]["terms"]
+            if term["domain"] == "general"
+        }
         assert bootstrap["permissions"]["can"]["admin"] is True
 
         source = client.post(
@@ -275,6 +286,66 @@ def test_candidate_dedupe_conflict_and_resolution() -> None:
         reason="低置信度推断", actor_id="actor-b", client_id="client-b",
     )
     assert low_confidence["type"] == "INFERENCE"
+
+
+def test_closeout_log_appends_without_conflicts() -> None:
+    settings = isolated_settings()
+    service = MemoryService(settings)
+    store = service.store
+    bootstrap = service.bootstrap("closeout-test")
+    workflow = " ".join(bootstrap["onboarding"]["workflows"]["closeout_log"])
+    for expected in [
+        "task_closeout_log", "APPENDED", "日志", "INFERENCE",
+        "memory_propose_term", "PENDING", "local task/deployment/progress log files",
+    ]:
+        assert expected in workflow
+    assert "系统运行规范" in bootstrap["global_instructions"]["text"]
+    assert "不是用户偏好" in bootstrap["global_instructions"]["text"]
+    assert "不另建本地任务" in bootstrap["global_instructions"]["text"]
+
+    first = store.add_candidate(
+        domain="general", entity="task", category="EVENTS", key="task_closeout_log",
+        value="第一项收尾日志：规范已补齐", memory_type="FACT", confidence=0.96,
+        detail={"date": "2026-12-19", "status": "completed", "verification": ["test pass"]},
+        source_ids=[], tags=["部署"], reason="任务收尾系统规范",
+        actor_id="closeout-actor", client_id="closeout-client",
+    )
+    assert first["candidate_status"] == "CREATED"
+    assert first["type"] == "INFERENCE"
+    assert "日志" in first["tags"]
+    assert first["detail"]["entry_count"] == 1
+    assert len(first["detail"]["entries"]) == 1
+
+    second = store.add_candidate(
+        domain="general", entity="task", category="EVENTS", key="task_closeout_log",
+        value="第二项收尾日志：部署已验收", memory_type="INFERENCE", confidence=0.95,
+        detail={"date": "2026-12-19", "status": "completed", "verification": ["e2e pass"]},
+        source_ids=[], tags=["进度"], reason="任务收尾系统规范",
+        actor_id="closeout-actor", client_id="closeout-client",
+    )
+    assert second["candidate_status"] == "APPENDED"
+    assert second["memory_id"] == first["memory_id"]
+    assert second["version"] == 2
+    assert second["log_entry_count"] == 2
+    assert second["detail"]["entry_count"] == 2
+    assert [entry["value"] for entry in second["detail"]["entries"]] == [
+        "第一项收尾日志：规范已补齐", "第二项收尾日志：部署已验收",
+    ]
+    assert store.stats()["active_memory_count"] == 1
+    assert store.stats()["open_conflicts"] == 0
+    assert [item["event"] for item in store.history(first["memory_id"])] == ["ADD", "APPEND"]
+    search = store.search_memories("第一项收尾日志", limit=10)
+    assert search["count"] == 1 and search["results"][0]["memory_id"] == first["memory_id"]
+
+    store.ensure_domain(
+        "newlogdomain", name="新日志域", description="验证新业务域自动获得核心日志词条",
+        auto_create=True, actor_id="closeout-actor", client_id="closeout-client",
+    )
+    new_terms = {
+        (term["dimension"], term["canonical_name"])
+        for term in store.list_vocabulary(status="ACTIVE", domain="newlogdomain")["terms"]
+    }
+    assert {("entity", "task"), ("key", "task_closeout_log"), ("tag", "日志")} <= new_terms
 
 
 def test_merge_delete_batch_and_reindex() -> None:
@@ -460,6 +531,8 @@ def test_mcp_stdio_two_clients_and_permissions() -> None:
         assert is_error is False and bootstrap_payload["system"] == "P-Memory"
         assert len(bootstrap_payload["tools"]) == 19
         assert bootstrap_payload["onboarding"]["workflows"]["write_memory"]
+        assert bootstrap_payload["onboarding"]["workflows"]["closeout_log"]
+        assert any(rule.startswith("CLOSEOUT LOG") for rule in bootstrap_payload["read_rules"])
         assert bootstrap_payload["vocabulary"]["default_domain"] == "general"
         assert isinstance(bootstrap_payload["compact_index"], list)
         assert bootstrap_payload["global_instructions"]["text"].count("ai-client-a") >= 1
@@ -1122,6 +1195,7 @@ def test_db_instructions_and_default_loading() -> None:
             onboarding = client.get("/api/instructions/client-onboarding", headers=writer_headers).json()
             assert onboarding["doc_key"] == "client-onboarding" and onboarding["version"] == 1
             assert "memory_bootstrap" in onboarding["text"]
+            assert "task_closeout_log" in onboarding["text"]
             first = client.get("/api/first-read?limit=5", headers=writer_headers).json()
             assert first["compact_index"][0]["key"] == "city"
             assert first["global_instructions"]["doc_key"] == "global-memory"

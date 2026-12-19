@@ -2,7 +2,7 @@
 
 本机独立运行、可审计、跨 AI 客户端共享的个人长期记忆服务。SQLite + FTS5 中文/英文检索，FastAPI REST 与 MCP（HTTP + stdio），不依赖 Docker、WSL 或本地大模型。
 
-- 当前版本：`0.2.0`（协议 `1.1`，schema `2`）
+- 当前版本：`0.2.1`（协议 `1.1`，schema `2`）
 - 服务地址：`http://127.0.0.1:8787/`（默认仅本机监听）
 - 健康检查：`GET /healthz`（无需 Key，不返回记忆数据）
 - 生产目录：`D:\P-Memory`；本仓库为开发与测试目录 `D:\perca\pmemory`
@@ -15,6 +15,7 @@
 - 运行规范（全局记忆规则、客户端接入、词表、迁移、纠错）存放在 SQLite 的 `instruction_docs` 表，版本可追溯，由 `memory_bootstrap` 自动下发。
 - `memory_bootstrap` / `GET /api/bootstrap` 默认返回 `compact_index`（ACTIVE 记忆精简索引，默认 100 条）、`global_instructions`、`permissions`、`vocabulary`、`instruction_docs`、`onboarding`、`tools`、`read_rules`。
 - 客户端全局规则文件的托管块由 `scripts/install-client-instructions.py` 从记忆库拉取并写入实际全局内容（`global-memory` 正文），开局加载就能看到全局规则，不会盲目开局；同时要求每个新会话先调用 `memory_bootstrap` 获取 `compact_index`、词表、权限和最新规则。
+- 任务完成、部署、批次/里程碑或最终回复前，AI 必须用 `task_closeout_log` 追加收尾日志；这是系统运行规范，不是用户偏好。多个条目写入同一条域内日志并保留版本，不产生同 key 冲突，也不再写本地任务/部署/进度日志文件或重复 Markdown。
 - 仓库只保留开发、部署、备份与审计文档；客户端规范不再写成长 Markdown 重复维护。
 
 ## 快速开始
@@ -27,7 +28,7 @@ Invoke-RestMethod http://127.0.0.1:8787/healthz
 .\scripts\stop-server.ps1
 ```
 
-启动脚本后台运行 `python -m pmemory.server`，日志在 `logs/`，PID 在 `run/server.pid`。访问 `http://127.0.0.1:8787/` 输入管理员 Key 使用管理台。
+启动脚本后台运行 `python -m pmemory.server`，服务进程/错误日志在 `logs/`，PID 在 `run/server.pid`；这些是运行基础设施，不是 AI 的任务日志。访问 `http://127.0.0.1:8787/` 输入管理员 Key 使用管理台。
 
 ## 密钥与权限
 
@@ -88,7 +89,7 @@ python scripts\install-client-instructions.py --client codex
 | doc_key | 内容 |
 | --- | --- |
 | `global-memory` | 每个新会话默认加载的全局长期记忆规则（随 bootstrap 下发） |
-| `client-onboarding` | 客户端自助接入、权限、写入前规则、验收 |
+| `client-onboarding` | 客户端自助接入、权限、写入前规则、强制收尾日志、验收 |
 | `vocabulary-guide` | 词表分层、命名、value_format、提议/审核/改名/合并/弃用 |
 | `memory-migration` | 分批迁移顺序、字段、词表、冲突与验收 |
 | `correction-guide` | 更新、重新归类、合并、恢复、归档、删除与安全边界 |
@@ -112,7 +113,7 @@ python scripts\verify-e2e.py
 python scripts\verify-client.py --client generic-ai
 ```
 
-- `run-tests.py`：隔离临时数据库运行 10 组自动化测试（含 DB 指令文档默认加载/版本历史、词表全生命周期、业务域作用域隔离与新业务域提议、权限矩阵、迁移兼容）。
+- `run-tests.py`：隔离临时数据库运行 11 组自动化测试（含收尾日志原生追加、DB 指令文档默认加载/版本历史、词表全生命周期、业务域作用域隔离与新业务域提议、权限矩阵、迁移兼容）。
 - `verify-e2e.py`：随机端口真实服务进程，覆盖健康检查、bootstrap 默认加载、指令文档更新与重启持久化、词表、检索、版本、冲突、加密备份恢复、MCP stdio 双客户端、权限与 Key 撤销。
 - `verify-client.py`：只读接入验收，不写任何记忆。
 
@@ -132,7 +133,7 @@ Fernet 加密 + SHA-256 + SQLite `integrity_check`。`.secrets/backup.key` 与 `
 
 - `docs/API-MCP.md`：REST API、MCP 工具、错误码、DB 指令文档接口与首次接入流程
 - `docs/ARCHITECTURE.md`：模块、表结构、检索、版本、权限与指令文档设计
-- `docs/DEPLOYMENT.md`：配置、启停、TLS/远程、Key 生命周期与 v0.2.0 升级
+- `docs/DEPLOYMENT.md`：配置、启停、TLS/远程、Key 生命周期与版本升级
 - `docs/BACKUP-RESTORE.md`：加密备份、恢复与灾难恢复
 - `docs/MEM0-AUDIT.md`：Mem0 v2.2.1 审计与选型结论
 - `docs/prompts/`：极简提示词入口（规范正文在 DB 指令文档）

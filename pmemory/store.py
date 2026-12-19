@@ -26,6 +26,15 @@ MEMORY_TYPES = ["FACT", "PREFERENCE", "GOAL", "INFERENCE", "UNKNOWN"]
 STATUSES = ["ACTIVE", "SUPERSEDED", "EXPIRED", "ARCHIVED", "DELETED"]
 DEFAULT_DOMAIN = "general"
 DEFAULT_DOMAIN_NAME = "通用"
+CLOSEOUT_LOG_ENTITY = "task"
+CLOSEOUT_LOG_CATEGORY = "EVENTS"
+CLOSEOUT_LOG_KEY = "task_closeout_log"
+CLOSEOUT_LOG_TAG = "日志"
+CORE_CLOSEOUT_TERMS = (
+    ("entity", "", CLOSEOUT_LOG_ENTITY, "Canonical actor for task closeout and work logs."),
+    ("key", CLOSEOUT_LOG_CATEGORY, CLOSEOUT_LOG_KEY, "Append-only task, deployment and progress closeout log."),
+    ("tag", "", CLOSEOUT_LOG_TAG, "Task closeout and durable work log tag."),
+)
 DIMENSIONS = ["entity", "key", "tag"]
 TERM_STATUSES = ["PENDING", "ACTIVE", "REJECTED", "DEPRECATED"]
 VALUE_FORMATS = ["text", "number", "integer", "boolean", "date", "datetime", "enum", "json"]
@@ -620,6 +629,37 @@ class MemoryStore:
         )
         return connection.execute("SELECT * FROM vocab_terms WHERE term_id = ?", (term_id,)).fetchone()
 
+    def _ensure_closeout_log_terms(
+        self,
+        connection: sqlite3.Connection,
+        domain: str,
+        *,
+        actor_id: str,
+        client_id: str,
+        reason: str,
+    ) -> None:
+        for dimension, category, canonical_name, definition in CORE_CLOSEOUT_TERMS:
+            normalized = normalize_term_name(dimension, canonical_name)
+            if self._alias_row(connection, domain, dimension, normalized) is not None:
+                continue
+            self._create_term_row(
+                connection,
+                domain=domain,
+                dimension=dimension,
+                category=category,
+                canonical_name=normalized,
+                normalized_name=normalized,
+                aliases=[],
+                definition=definition,
+                value_format="text",
+                enum_values=[],
+                examples=[],
+                status="ACTIVE",
+                actor_id=actor_id,
+                client_id=client_id,
+                reason=reason,
+            )
+
     def _reactivate_rejected(
         self, connection: sqlite3.Connection, row: sqlite3.Row, *, status: str,
         actor_id: str, client_id: str, reason: str,
@@ -679,6 +719,10 @@ class MemoryStore:
                    VALUES (?, ?, ?, 'ACTIVE', ?, ?)""",
                 (domain_id, str(name or domain_id).strip() or domain_id, str(description or "").strip(),
                  timestamp, timestamp),
+            )
+            self._ensure_closeout_log_terms(
+                connection, domain_id, actor_id=actor_id, client_id=client_id,
+                reason="Seed core task closeout log vocabulary for new domain",
             )
             self._bump_vocab(connection)
             self.audit(
@@ -917,6 +961,12 @@ class MemoryStore:
             elif domain_row["status"] != "ACTIVE":
                 raise ValidationError(f"Vocabulary domain '{domain_id}' is not active.")
 
+            if domain_status == "ACTIVE":
+                self._ensure_closeout_log_terms(
+                    connection, domain_id, actor_id=actor_id, client_id=client_id,
+                    reason="Ensure core task closeout log vocabulary is active",
+                )
+
             for alias in cleaned_aliases:
                 clash = self._alias_row(connection, domain_id, dimension, alias)
                 if clash is not None:
@@ -1083,6 +1133,10 @@ class MemoryStore:
                     resource_type="vocab_domain", resource_id=row["domain_id"], result="success",
                     status_code=200, connection=connection,
                     detail={"activated_by_term_id": term_id, "reason": reason},
+                )
+                self._ensure_closeout_log_terms(
+                    connection, row["domain_id"], actor_id=actor_id, client_id=client_id,
+                    reason="Seed core task closeout log vocabulary after domain activation",
                 )
             self._bump_vocab(connection)
             self.audit(
@@ -1406,6 +1460,18 @@ class MemoryStore:
             rows_to_ensure: list[tuple[str, str, str, str, str]] = [
                 (DEFAULT_DOMAIN, "entity", "", "user", "The human owner of this memory library."),
             ]
+            active_domains = [
+                DEFAULT_DOMAIN,
+                *[
+                    row["domain_id"]
+                    for row in tx.execute(
+                        "SELECT domain_id FROM vocab_domains WHERE status = 'ACTIVE' ORDER BY domain_id"
+                    ).fetchall()
+                ],
+            ]
+            for domain in dict.fromkeys(active_domains):
+                for dimension, category, name, definition in CORE_CLOSEOUT_TERMS:
+                    rows_to_ensure.append((domain, dimension, category, name, definition))
             for row in tx.execute(
                 "SELECT DISTINCT domain, entity, category, key, tags FROM memories"
             ).fetchall():
@@ -1853,6 +1919,19 @@ class MemoryStore:
         entity = entity_row["canonical_name"]
         key = key_row["canonical_name"]
         tags = canonical_tags
+        is_closeout_log = (
+            entity == CLOSEOUT_LOG_ENTITY
+            and category == CLOSEOUT_LOG_CATEGORY
+            and key == CLOSEOUT_LOG_KEY
+        )
+        if is_closeout_log:
+            memory_type = "INFERENCE"
+            if CLOSEOUT_LOG_TAG not in tags:
+                tag_row = self._resolve_term_row(
+                    domain_id, "tag", CLOSEOUT_LOG_TAG, auto_register=True,
+                    actor_id=actor_id, client_id=client_id,
+                )
+                tags.append(tag_row["canonical_name"])
         self._validate_value_format(self._term_payload(key_row), value.strip())
         for source_id in source_ids:
             if self.connection().execute("SELECT 1 FROM sources WHERE source_id = ?", (source_id,)).fetchone() is None:
@@ -2031,6 +2110,19 @@ class MemoryStore:
         entity = entity_row["canonical_name"]
         key = key_row["canonical_name"]
         tags = canonical_tags
+        is_closeout_log = (
+            entity == CLOSEOUT_LOG_ENTITY
+            and category == CLOSEOUT_LOG_CATEGORY
+            and key == CLOSEOUT_LOG_KEY
+        )
+        if is_closeout_log:
+            memory_type = "INFERENCE"
+            if CLOSEOUT_LOG_TAG not in tags:
+                tag_row = self._resolve_term_row(
+                    domain_id, "tag", CLOSEOUT_LOG_TAG, auto_register=True,
+                    actor_id=actor_id, client_id=client_id,
+                )
+                tags.append(tag_row["canonical_name"])
         self._validate_value_format(self._term_payload(key_row), value.strip())
         for source_id in source_ids:
             if self.connection().execute("SELECT 1 FROM sources WHERE source_id = ?", (source_id,)).fetchone() is None:
@@ -2055,6 +2147,71 @@ class MemoryStore:
                ORDER BY updated_at DESC""",
             (domain_id, entity.strip(), category, key.strip()),
         ).fetchall()
+        if is_closeout_log:
+            entry = {
+                "logged_at": now_iso(),
+                "value": value.strip(),
+                "detail": dict(detail or {}),
+                "type": memory_type,
+                "client_id": client_id,
+                "source_id": source["source_id"],
+            }
+            if existing_rows:
+                existing_row = existing_rows[0]
+                existing = self._memory_payload(existing_row, detail=True)
+                existing_detail = dict(existing.get("detail") or {})
+                entries = existing_detail.get("entries")
+                entries = list(entries) if isinstance(entries, list) else []
+                if not entries:
+                    legacy_detail = {k: v for k, v in existing_detail.items() if k != "entries"}
+                    if existing.get("value") or legacy_detail:
+                        entries.append({
+                            "logged_at": existing.get("updated_at"),
+                            "value": existing.get("value") or "",
+                            "detail": legacy_detail,
+                            "type": existing.get("type"),
+                            "client_id": "legacy",
+                            "source_ids": existing.get("source_ids") or [],
+                        })
+                entries.append(entry)
+                merged_tags = list(dict.fromkeys([*existing.get("tags", []), *tags]))
+                merged_sources = list(dict.fromkeys([*existing.get("source_ids", []), *source_ids]))
+                updated = self.update_memory(
+                    existing["memory_id"],
+                    value=value.strip(),
+                    detail={
+                        "log_type": "task_closeout",
+                        "entry_count": len(entries),
+                        "entries": entries,
+                    },
+                    reason=f"Task closeout log append: {reason}",
+                    actor_id=actor_id,
+                    client_id=client_id,
+                    confidence=confidence,
+                    tags=merged_tags,
+                    source_ids=merged_sources,
+                    event="APPEND",
+                )
+                updated["candidate_status"] = "APPENDED"
+                updated["merged_source_id"] = source["source_id"]
+                updated["log_entry_count"] = len(entries)
+                return updated
+            detail = {
+                "log_type": "task_closeout",
+                "entry_count": 1,
+                "entries": [entry],
+            }
+            created = self.add_memory(
+                domain=domain_id, entity=entity, category=category, key=key, value=value,
+                memory_type=memory_type, status="ACTIVE", confidence=confidence,
+                importance=min(0.7, confidence), detail=detail, source_ids=source_ids,
+                tags=tags, valid_from=None, valid_until=None,
+                actor_id=actor_id, client_id=client_id,
+            )
+            created["candidate_status"] = "CREATED"
+            created["merged_source_id"] = source["source_id"]
+            created["log_entry_count"] = 1
+            return created
         normalized_value = normalize_value(value)
         duplicate = next((row for row in existing_rows if normalize_value(row["value"]) == normalized_value), None)
         if duplicate is not None:

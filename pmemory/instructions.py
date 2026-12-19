@@ -22,12 +22,22 @@ GLOBAL_MEMORY_INSTRUCTIONS = """# P-Memory 全局长期记忆（记忆库自动�
 - 作用域内写入默认落入作用域 domain；跨业务偏好、通用规则必须显式传 `domain="general"`。写入前先 `memory_search` 查重。
 - 新业务不需要改代码：用 `memory_propose_term` 提议新 domain（传 `domain`、`domain_name`、`domain_description`）及缺失的 entity/key 词条；管理员批准后自动生效，下次 `memory_bootstrap` 即可看到。之后在新业务工作区的 MCP 配置里用 `PMEMORY_DOMAIN`/`--domain`（或 HTTP 头 `X-P-Memory-Domain`）绑定该域。
 
-## 写入（仅长期有效信息或用户明确要求记住时）
+## 写入（长期有效信息与强制收尾日志）
 
 - 先 `memory_search` 查重；用 `memory_add_candidate` 提交，包含 domain、entity、category、key、value、type、confidence、source_ids、tags、detail、reason。
 - `entity` / `key` 必须使用 `bootstrap.vocabulary` 中的 ACTIVE 标准名或别名，禁止自己造词；缺词时按 `VOCABULARY_TERM_REQUIRED` 返回的 `details.suggested_arguments` 调用 `memory_propose_term`（manager/admin 直接生效，普通 Key 进入 PENDING，等待批准后重试）。
 - 只有用户明确确认的信息才标为 `FACT` 或 `PREFERENCE`；AI 推断/总结标为 `INFERENCE`；目标/待办标为 `GOAL`；不确定标为 `UNKNOWN`。
+- 任务收尾日志是强制系统运行规范，不受“仅长期有效信息或用户明确要求”限制；按其原生追加工作流写入，不属于用户偏好。
 - 禁止写入 API Key、密码、Token、Cookie、私钥、证件号、银行卡等敏感凭据或临时聊天噪音。
+
+## 任务收尾与日志（强制）
+
+- 这是所有 AI 都必须执行的系统运行规范，**不是用户偏好**；不得把它归入 `user/PREFERENCES`，也不得等待用户提醒。
+- 触发时机：任务完成、部署结束、批次/里程碑完成、任务受阻或暂停、上下文将切换，以及向用户发出最终答复前，必须写一条收尾日志；同一任务不要重复提交相同条目。
+- 统一调用 `memory_add_candidate`，写入当前作用域业务域（未绑定作用域时写 `bootstrap.default_domain`）：`entity="task"`、`category="EVENTS"`、`key="task_closeout_log"`、`type="INFERENCE"`、`tags` 至少包含 `日志`。P-Memory 会在该业务域追加到同一条日志记忆并保留版本，返回 `APPENDED`；不要为每次任务另造 key，也不要改用 `user/PREFERENCES`。
+- `value` 写一行可检索的任务结果；`detail` 至少包含 `date`、`status`、`summary`、`changes`、`verification`、`commits`、`deployment`、`pending`、`next_steps`（无则空数组）。`source_ids` 引用关键证据，候选本身也会自动留源。只写结果摘要，不贴原始聊天全文、密钥、Token 或个人敏感信息。
+- 只记录可复核的执行结果；失败、阻塞或未完成项必须如实写入。若旧实例缺少收尾词条，按 `VOCABULARY_TERM_REQUIRED` 用 `memory_propose_term` 提议并如实报告 `PENDING`；不得自造词、绕过审批或声称已写入。服务不可用时明确报告，不能伪造日志。
+- **不另建本地任务、部署或进度日志文件，不在 `reports/` 或重复 Markdown 中留档。** P-Memory 服务自身的进程/错误日志属于运行基础设施，不是本节所指的 AI 工作日志，不得据此删除。
 
 ## 纠错、冲突与权限
 
@@ -70,7 +80,11 @@ CLIENT_ONBOARDING_INSTRUCTIONS = """# P-Memory 客户端自助接入（记忆库
 
 `bootstrap.domain_scope.scoped=true` 时，普通读写只允许作用域业务域和 `general`；跨业务偏好写 `general`，业务内容写作用域域，禁止访问其他业务域。未设置作用域（未配 `PMEMORY_DOMAIN`）的客户端可读全库，默认写入 `general`；建议每个业务工作区都绑定自己的域。新业务先提议 domain 与词条，批准后自动出现在 `bootstrap.vocabulary.domains`。
 
-## 4. 验收
+## 4. 任务收尾日志（强制）
+
+任务完成、部署结束、批次完成、受阻/暂停或最终回复前，必须调用 `memory_add_candidate` 追加 `domain=当前业务域`、`entity=task`、`category=EVENTS`、`key=task_closeout_log`、`type=INFERENCE`、`tags` 至少含 `日志` 的收尾日志。它是系统运行规范，不是用户偏好；服务端会把多条记录追加到同一条日志记忆并保留版本，不产生同 key 冲突。`value` 写一行结果，`detail` 写日期、状态、改动、验证、提交、部署、未完成项和下一步。禁止另建本地任务/部署/进度日志文件或重复 Markdown；服务自身进程日志除外。
+
+## 5. 验收
 
 `python scripts\\verify-client.py --client <client-id>`（只读，不写记忆）。脚本检查 healthz、bootstrap（含 compact_index 与 global_instructions）、first-read、search。
 """
@@ -82,7 +96,7 @@ P-Memory 采用“系统核心固定 + 业务词表由数据库维护”的两�
 ## 分层与命名
 
 - 系统固定：`category`（17 类）、`type`（`FACT/PREFERENCE/GOAL/INFERENCE/UNKNOWN`）、`status`、权限 scope。
-- 业务词表：`domain` 业务域、`entity`、`key`（必须绑定 category）、`tag`。
+- 业务词表：`domain` 业务域、`entity`、`key`（必须绑定 category）、`tag`。每个 ACTIVE 域以及新激活业务域都会自动预置收尾日志核心词：`entity=task`、`key=task_closeout_log`（`EVENTS`）、`tag=日志`；AI 无需为常规任务日志重复提议。
 - `domain`：2～40 位小写字母开头，只含 `a-z0-9_-`，默认 `general`。
 - 业务隔离：每个业务一个 domain，`general` 是跨业务共享域。提议新业务域时同时传 `domain_name`、`domain_description`；批准后会把新域自动下发给所有客户端，无需改代码。工作区通过 `PMEMORY_DOMAIN`/`--domain` 或 `X-P-Memory-Domain` 绑定后，只能读写该域与 `general`。
 - `entity` / `key`：2～64 位小写 snake_case/kebab-case；`key` 的 category 必须与候选记忆的 `category` 一致，否则 `VOCABULARY_CATEGORY_MISMATCH`。
@@ -158,7 +172,7 @@ MEMORY_MIGRATION_INSTRUCTIONS = """# P-Memory 记忆迁移规范（记忆库托�
 
 ## 安全与每批验收
 
-- 只迁可长期复用的信息；不迁临时日志、一次性聊天、无依据猜测。
+- 只迁可长期复用的信息；不迁旧的一次性临时聊天、运行噪音或无依据猜测。当前任务的部署、进度与收尾日志不属于旧临时日志：必须按全局规范通过 `task_closeout_log` 写入 P-Memory，不能写成本地日志文件。
 - 禁止写入 API Key、密码、Token、Cookie、私钥、证件号、银行卡等敏感凭据；原文含敏感内容先脱敏或跳过。
 - 每批记录提交数、`CREATED` / `DUPLICATE_MERGED` / `CONFLICT_CREATED` 数量与 `memory_id` 列表；用中文关键词 `memory_search` 抽检至少 3 条；检查没有敏感凭据、没有重复、没有把推断标成 FACT；不准向生产库写入测试数据。
 - 备份并记录 `/api/health` 的 `memory_count/active_memory_count/vocab_term_count/vocabulary_version`。

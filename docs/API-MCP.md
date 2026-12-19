@@ -48,7 +48,7 @@ Scope：
 
 | 方法 | 路径 | 权限 | 说明 |
 | --- | --- | --- | --- |
-| GET | `/healthz` | 无需 Key | 仅返回 `{"status":"ok","service":"P-Memory","version":"0.2.0"}`，不访问记忆数据 |
+| GET | `/healthz` | 无需 Key | 仅返回 `{"status":"ok","service":"P-Memory","version":"0.2.1"}`，不访问记忆数据 |
 | GET | `/` | 无需 Key | 返回管理台 HTML；实际操作需要输入管理员 Key |
 | GET | `/api/health` | read | 数据库状态、FTS5 integrity-check、记忆/来源/版本/客户端/冲突/审计计数 |
 | GET | `/api/protocol` | read | 系统/协议版本与工具列表 |
@@ -66,7 +66,7 @@ Scope：
 ```json
 {
   "system": "P-Memory",
-  "system_version": "0.2.0",
+  "system_version": "0.2.1",
   "memory_protocol_version": "1.1",
   "schema_version": "2",
   "library_id": "library_personal_001",
@@ -137,11 +137,13 @@ Scope：
 | DELETE | `/api/memories/{memory_id}?hard=false&purge_sources=false&reason=...` | manage_memory | 默认逻辑删除（`DELETED`，保留版本/来源）；`hard=true` 彻底删除记忆、版本与关联冲突；`purge_sources=true` 仅清理不再被任何记忆/版本/冲突引用的来源 |
 | POST | `/api/memories/batch` | manage_memory | body：`memory_ids`（1-200 个）、`patch`（可含 `value`/`detail`/`status`/`confidence`/`tags`）、`reason`；返回 `updated_count`、`error_count`、`updated`、`errors`（逐项独立执行） |
 
-`POST /api/memories/candidates` 的三种返回形态：
+`POST /api/memories/candidates` 的常规返回形态：
 
 1. 新建 / 重复合并：返回记忆对象，并带 `candidate_status`（`CREATED` 或 `DUPLICATE_MERGED`）与 `merged_source_id`；重复合并时 `version` 递增、来源/标签/缺失 detail 被合并，不新建记忆。
 2. 冲突：返回 `{"status":"CONFLICT","candidate_status":"CONFLICT_CREATED","memory_id":"原记忆ID","source_id":"...","conflict":{...}}`，原记忆不被改写。
 3. 校验失败：422 `VALIDATION_ERROR`（未知分类/类型、缺少字段、未知 source_id、置信度越界、低置信度 FACT 已自动降级而不会报错）。
+
+强制收尾日志采用原生追加语义：各 ACTIVE 业务域自动预置 `entity=task`、`category=EVENTS`、`key=task_closeout_log`、`tag=日志`。首次候选返回 `CREATED`；后续调用把新条目追加到同一记忆的 `detail.entries` 并生成 `APPEND` 版本，返回 `candidate_status=APPENDED` 与 `log_entry_count`，不会把不同任务结果判成 key 冲突。服务端固定此工作流为 `type=INFERENCE` 并自动补 `日志` 标签；新业务域激活时也会自动获得这三个核心词条。
 
 `POST /api/memories/merge` 会先更新 primary（`event=MERGE`），再把 duplicate 置为 `ARCHIVED`（生成 duplicate 的新版本），因此双方 `history` 都保留。
 
@@ -240,7 +242,7 @@ python -m pmemory.mcp_stdio
 
 每次新会话都必须重新执行 1、3，因为 AI 会话上下文不保证跨会话保留；不要重复创建用户资料或覆盖已有记忆。客户端全局规则文件只需保留一条“每会话先调用 memory_bootstrap”的托管块（`scripts/install-client-instructions.py` 可自动写入），不再复制长文档。
 
-## 5. v0.2.0 自助接入与词表（schema 2 / protocol 1.1）
+## 5. v0.2.x 自助接入与词表（schema 2 / protocol 1.1）
 
 `memory_bootstrap` / `GET /api/bootstrap` 新增：
 

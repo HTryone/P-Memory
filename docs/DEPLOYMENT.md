@@ -155,3 +155,10 @@ python scripts\verify-e2e.py
 - 运行规范统一存放在 DB 指令文档库：`global-memory`、`client-onboarding`、`vocabulary-guide`、`memory-migration`、`correction-guide`；用 `python -m pmemory.cli instruction list|show|set` 或管理台“指令文档”维护，`GET /api/instructions/{doc_key}` / MCP `memory_get_instruction` 读取。仓库只保留开发/部署/运维文档，不再保留重复的客户端规范长文档。
 - 管理台新增“词表与归类（Vocabulary）”与“指令文档（记忆库自动下发）”面板：查看/审核/改名/合并/弃用词条、新建业务域、提议新词、重新归类记忆，以及编辑 DB 托管规范模板。
 - 部署后仍须遵守：先代码仓库测试成功再部署生产；生产数据变更前先备份；不向生产库写入合成测试数据。
+
+## 9. v0.2.1 任务收尾日志升级
+
+- 每个 ACTIVE 业务域启动时自动补 `entity=task`、`key=task_closeout_log`（`category=EVENTS`）、`tag=日志`；新激活业务域也会立即获得同一组核心词条。旧库无需手工迁移词表。
+- `memory_add_candidate` 对该标准身份启用原生追加：首次 `CREATED`，后续将条目写入 `detail.entries` 并生成 `APPEND` 版本，返回 `APPENDED`；不会触发普通候选的同 key 不同值冲突。服务端固定日志类型为 `INFERENCE`，并自动补 `日志` 标签。
+- 生产升级顺序：开发目录 `run-tests.py` 与 `verify-e2e.py` 通过 → 创建并校验加密备份 → 同步代码/测试/文档 → 用管理员 CLI `instruction set` 同步 `default_instruction_docs` → 重启服务 → `verify-client.py` 校验新规则与新工作流 → 重跑 `install-client-instructions.py` 刷新 Codex/DSH 全局托管块。
+- 任务、部署、进度日志只写 P-Memory，不再另建本地工作日志或重复 Markdown；服务自身的 `logs/` 进程/错误日志仍作为运行基础设施保留。

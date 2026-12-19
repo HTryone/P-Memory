@@ -159,8 +159,14 @@ def main() -> int:
             check(
                 bool(bootstrap["onboarding"]["first_connect_checklist"])
                 and bool(bootstrap["onboarding"]["workflows"]["write_memory"])
+                and bool(bootstrap["onboarding"]["workflows"]["closeout_log"])
                 and bool(bootstrap["onboarding"]["examples"]["memory_add_candidate"]),
                 "bootstrap self-onboarding payload",
+            )
+            check(
+                any(rule.startswith("CLOSEOUT LOG") for rule in bootstrap["read_rules"])
+                and "task_closeout_log" in bootstrap["global_instructions"]["text"],
+                "bootstrap default-loads mandatory closeout log norm",
             )
             check(
                 isinstance(bootstrap["compact_index"], list)
@@ -378,6 +384,25 @@ def main() -> int:
             "entity": "user", "category": "DEVICES", "key": "x", "value": "y",
         })
         check(error_denied and denied["error"]["code"] == "FORBIDDEN", "MCP read-only key cannot write")
+        error_log1, log1 = client_a.tool("memory_add_candidate", {
+            "domain": "general", "entity": "task", "category": "EVENTS", "key": "task_closeout_log",
+            "value": "E2E 第一批任务完成", "type": "INFERENCE", "confidence": 0.95,
+            "detail": {"status": "completed", "verification": ["mcp pass"]},
+            "tags": ["部署"], "reason": "任务收尾系统规范",
+        })
+        error_log2, log2 = client_a.tool("memory_add_candidate", {
+            "domain": "general", "entity": "task", "category": "EVENTS", "key": "task_closeout_log",
+            "value": "E2E 第二轮部署完成", "type": "INFERENCE", "confidence": 0.95,
+            "detail": {"status": "completed", "verification": ["e2e pass"]},
+            "tags": ["进度"], "reason": "任务收尾系统规范",
+        })
+        check(
+            not error_log1 and log1["candidate_status"] == "CREATED"
+            and not error_log2 and log2["candidate_status"] == "APPENDED"
+            and log2["memory_id"] == log1["memory_id"] and log2["log_entry_count"] == 2
+            and log2["detail"]["entries"][0]["value"] == "E2E 第一批任务完成",
+            "MCP closeout log appends with version history",
+        )
 
         with httpx.Client(base_url=base, timeout=15.0, headers=admin_headers) as client:
             revoked = client.delete(f"/api/keys/{key_a['record']['key_id']}")
