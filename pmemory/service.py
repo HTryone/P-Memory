@@ -45,6 +45,7 @@ READ_RULES = [
     "Global rules and guides live in the memory database: follow global_instructions from bootstrap; read other docs with memory_get_instruction(doc_key) (listed in bootstrap.instruction_docs). Do not rely on stale local docs.",
     "Business domains: `general` is shared across every workspace; business memories live in their own domain. When bootstrap.domain_scope.scoped is true, reads and writes are limited to the scope domain plus `general` (default writes go to the scope domain; pass domain='general' explicitly for cross-business preferences). Never read or write another business domain from a scoped workspace; propose missing terms/domains with memory_propose_term.",
     "CLOSEOUT LOG (MANDATORY SYSTEM NORM, not a user preference): before the final reply after task completion, deployment, a meaningful batch/milestone, a blocker/pause, or a context switch, call memory_add_candidate in the current business domain with entity='task', category='EVENTS', key='task_closeout_log', type='INFERENCE', and tag='日志'. Put a concise result in value and date/status/summary/changes/verification/commits/deployment/pending/next_steps in detail. The first entry returns CREATED; later entries append to the same per-domain log with version history (APPENDED) instead of creating key conflicts. Do not create local task/deployment/progress log files or duplicate reports; service process/error/startup-sync logs remain infrastructure. Missing terms follow VOCABULARY_TERM_REQUIRED -> memory_propose_term -> report PENDING; never invent terms or claim a failed write succeeded.",
+    "PERMISSION POLICY: trusted local AI clients default to the shared-ai key with admin scope while keeping distinct client_id values for audit. Only shares intended for external people or devices use separate least-privilege keys (for example android-readonly). Never auto-provision or downgrade a local AI client to a low-privilege key.",
     "Respect bootstrap.permissions: never attempt operations outside your scopes; never output or log API keys or the whole memory library.",
 ]
 
@@ -126,8 +127,8 @@ class MemoryService:
             "note": (
                 "Operations outside your effective scopes return FORBIDDEN. Ask the user to perform them "
                 "in the local admin console or issue a key with the needed scope. Trusted local AI clients "
-                "share the least-privilege shared-ai key with distinct client_id values; never print the key "
-                "or expose the key file outside trusted local clients."
+                "share the admin shared-ai key with distinct client_id values; only external shares use "
+                "least-privilege keys. Never print a key or expose the key file outside trusted local clients."
             ),
         }
         onboarding = {
@@ -278,9 +279,10 @@ class MemoryService:
                 },
             },
             "key_management": (
-                "All AI clients share one least-privilege key (`shared-ai`, read + write_candidate) while keeping "
-                "per-client identity through X-Client-Id/PMEMORY_CLIENT_ID for audit. Admin and read-only device keys "
-                "remain separate by permission. scopes: read; write_candidate (implies read+propose_term); "
+                "All trusted local AI clients share one admin key (`shared-ai`) while keeping per-client identity "
+                "through X-Client-Id/PMEMORY_CLIENT_ID for audit. Only external shares use least-privilege keys "
+                "(for example read-only Android); the local admin console key remains separate. "
+                "scopes: read; write_candidate (implies read+propose_term); "
                 "propose_term; manage_memory; manage_vocabulary; admin (implies all). Keys live only in the local private "
                 "D:\\P-Memory\\.secrets\\client-keys.txt file; never print, log, commit, or expose the key file "
                 "outside trusted local clients."

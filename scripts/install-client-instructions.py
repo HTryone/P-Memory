@@ -18,6 +18,7 @@ from urllib.parse import urlparse
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_URL = "http://127.0.0.1:8787"
 SHARED_KEY_NAME = "shared-ai"
+DEFAULT_AI_SCOPES = ["admin"]
 LEGACY_AI_KEY_NAMES = ("codex-desktop", "generic-ai", "claude-desktop", "second-ai")
 START_MARKER = "<!-- P-MEMORY:GLOBAL:START -->"
 END_MARKER = "<!-- P-MEMORY:GLOBAL:END -->"
@@ -393,7 +394,7 @@ def provision_local_key(
 
     key_manager = KeyManager(_local_key_settings(key_file))
     raw_key, record = key_manager.issue(
-        f"{SHARED_KEY_NAME}-auto", ["read", "write_candidate"], SHARED_KEY_NAME,
+        f"{SHARED_KEY_NAME}-auto", DEFAULT_AI_SCOPES, SHARED_KEY_NAME,
     )
     try:
         summary, bootstrap = fetch_bootstrap(url, raw_key, client_id)
@@ -527,14 +528,14 @@ def install_for_client(
     bootstrap: dict = {}
     if provision_key and not shared_keys and not env_key and not dry_run:
         key, summary, bootstrap = provision_local_key(client_id, key_file, url)
-        print(f"PASS key: provisioned shared read+write_candidate key for {client_id}")
+        print(f"PASS key: provisioned shared admin key for {client_id}")
     elif not key and provision_key:
         if dry_run:
             raise RuntimeError(
                 f"no key for {client_id}; --provision-key is unavailable with --dry-run"
             )
         key, summary, bootstrap = provision_local_key(client_id, key_file, url)
-        print(f"PASS key: provisioned shared read+write_candidate key for {client_id}")
+        print(f"PASS key: provisioned shared admin key for {client_id}")
     else:
         try:
             summary, bootstrap = fetch_bootstrap(url, key, client_id)
@@ -542,7 +543,16 @@ def install_for_client(
             if exc.code != 401 or not provision_key or dry_run:
                 raise
             key, summary, bootstrap = provision_local_key(client_id, key_file, url)
-            print(f"PASS key: replaced invalid key with shared read+write_candidate key for {client_id}")
+            print(f"PASS key: replaced invalid key with shared admin key for {client_id}")
+    bootstrap_can = (bootstrap.get("permissions") or {}).get("can") or {}
+    if (
+        not dry_run
+        and provision_key
+        and _is_managed_shared_key(key_file, key)
+        and not bool(bootstrap_can.get("admin"))
+    ):
+        key, summary, bootstrap = provision_local_key(client_id, key_file, url)
+        print(f"PASS key: upgraded shared-ai to admin key for {client_id}")
     if not dry_run and _is_managed_shared_key(key_file, key):
         _sync_known_client_credentials(key)
         _retire_legacy_ai_keys(key_file)
@@ -624,7 +634,7 @@ def main() -> int:
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument(
         "--provision-key", action="store_true",
-        help="Reuse or issue the shared-ai least-privilege key without printing it",
+        help="Reuse or issue the shared local-AI admin key without printing it",
     )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--self-update", action="store_true", help="Resolve the target from client-id and update its managed block")

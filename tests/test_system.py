@@ -1394,6 +1394,7 @@ def test_zero_touch_installer_auto_sync_and_key_rotation() -> None:
         assert sum(line.startswith("shared-ai=") for line in first_key_lines) == 1
         assert any(line.startswith("admin=") for line in first_key_lines)
         assert any(line.startswith("android-readonly=") for line in first_key_lines)
+        assert "provisioned shared admin key for codex-desktop" in rendered_first
         for legacy_key in (codex_legacy_key, dsh_legacy_key, second_legacy_key):
             try:
                 service.keys.authenticate(legacy_key)
@@ -1403,10 +1404,13 @@ def test_zero_touch_installer_auto_sync_and_key_rotation() -> None:
         assert service.keys.authenticate(admin_key).has("admin")
         assert service.keys.authenticate(android_key).scopes == ("read",)
 
-        old_codex_key = installer.load_key(key_file, "codex-desktop")
-        assert old_codex_key.startswith("pm_")
-        assert old_codex_key in codex_config.read_text(encoding="utf-8")
-        assert old_codex_key in dsh_credentials.read_text(encoding="utf-8")
+        first_shared_key = installer.load_key(key_file, "codex-desktop")
+        assert first_shared_key.startswith("pm_")
+        assert first_shared_key in codex_config.read_text(encoding="utf-8")
+        assert first_shared_key in dsh_credentials.read_text(encoding="utf-8")
+        first_shared_principal = service.keys.authenticate(first_shared_key)
+        assert first_shared_principal.scopes == ("admin",)
+        assert first_shared_principal.has("admin")
         keys_before_refusal = key_file.read_bytes()
         try:
             installer.provision_local_key(
@@ -1416,10 +1420,6 @@ def test_zero_touch_installer_auto_sync_and_key_rotation() -> None:
         except RuntimeError as exc:
             assert "refusing to provision a local key" in str(exc)
         assert key_file.read_bytes() == keys_before_refusal
-        with key_file.open("a", encoding="utf-8") as handle:
-            handle.write("shared-ai=pm_invalid-for-rotation-test\n")
-            handle.write("codex-desktop=pm_invalid-legacy-rotation-test\n")
-        assert installer.load_key(key_file, "codex-desktop") == "pm_invalid-for-rotation-test"
 
         global_template = service.get_instruction("global-memory", "any")["template"]
         marker = "ZERO-TOUCH-AUTO-UPDATE"
@@ -1430,6 +1430,18 @@ def test_zero_touch_installer_auto_sync_and_key_rotation() -> None:
             actor_id="test-admin",
             client_id="test-admin",
         )
+        low_shared_key, _ = service.keys.issue(
+            "shared-ai-low-test", ["read", "write_candidate"], "shared-ai"
+        )
+        remaining_key_lines = key_file.read_text(encoding="utf-8").splitlines()
+        key_file.write_text(
+            "\n".join(remaining_key_lines + [f"shared-ai={low_shared_key}"]) + "\n",
+            encoding="utf-8",
+        )
+        dsh_credentials.write_text(
+            f'PMEMORY_API_KEY: "{admin_key}"\nOTHER_API_KEY: "test-placeholder"\n',
+            encoding="utf-8",
+        )
         second_output = io.StringIO()
         with contextlib.redirect_stdout(second_output):
             code, second_results = installer.sync_known(
@@ -1438,26 +1450,70 @@ def test_zero_touch_installer_auto_sync_and_key_rotation() -> None:
         rendered_second = second_output.getvalue()
         assert code == 0 and len(second_results) == 2
         assert all(item["status"] == "ok" for item in second_results)
-        assert "replaced invalid key with shared read+write_candidate key for codex-desktop" in rendered_second
+        assert "upgraded shared-ai to admin key for codex-desktop" in rendered_second
         assert "pm_" not in rendered_second
-        new_codex_key = installer.load_key(key_file, "codex-desktop")
-        assert new_codex_key.startswith("pm_") and new_codex_key != old_codex_key
-        try:
-            service.keys.authenticate(old_codex_key)
-            raise AssertionError("replaced client key was not revoked")
-        except UnauthorizedError:
-            pass
+        upgraded_key = installer.load_key(key_file, "codex-desktop")
+        assert upgraded_key.startswith("pm_")
+        assert upgraded_key not in {first_shared_key, low_shared_key}
+        upgraded_principal = service.keys.authenticate(upgraded_key)
+        assert upgraded_principal.scopes == ("admin",)
+        assert upgraded_principal.has("admin")
+        for revoked_shared in (first_shared_key, low_shared_key):
+            try:
+                service.keys.authenticate(revoked_shared)
+                raise AssertionError("previous shared-ai key was not revoked")
+            except UnauthorizedError:
+                pass
         assert sum(
             line.startswith("shared-ai=")
             for line in key_file.read_text(encoding="utf-8").splitlines()
         ) == 1
         assert "codex-desktop=" not in key_file.read_text(encoding="utf-8")
-        assert new_codex_key in codex_config.read_text(encoding="utf-8")
-        assert new_codex_key in dsh_credentials.read_text(encoding="utf-8")
+        assert upgraded_key in codex_config.read_text(encoding="utf-8")
+        assert upgraded_key in dsh_credentials.read_text(encoding="utf-8")
+        assert admin_key not in dsh_credentials.read_text(encoding="utf-8")
         assert service.keys.authenticate(admin_key).has("admin")
         assert service.keys.authenticate(android_key).scopes == ("read",)
         assert marker in codex_target.read_text(encoding="utf-8")
         assert marker in dsh_target.read_text(encoding="utf-8")
+
+        template_for_rotation = service.get_instruction("global-memory", "any")["template"]
+        rotation_marker = "ZERO-TOUCH-INVALID-ROTATION"
+        service.store.update_instruction_doc(
+            "global-memory",
+            content=template_for_rotation + f"\n<!-- {rotation_marker} -->\n",
+            reason="zero-touch installer invalid-key rotation test",
+            actor_id="test-admin",
+            client_id="test-admin",
+        )
+        with key_file.open("a", encoding="utf-8") as handle:
+            handle.write("shared-ai=pm_invalid-for-rotation-test\n")
+            handle.write("codex-desktop=pm_invalid-legacy-rotation-test\n")
+        assert installer.load_key(key_file, "codex-desktop") == "pm_invalid-for-rotation-test"
+        third_output = io.StringIO()
+        with contextlib.redirect_stdout(third_output):
+            code, third_results = installer.sync_known(
+                url=base, key_file=key_file, dry_run=False, provision_key=True,
+            )
+        rendered_third = third_output.getvalue()
+        assert code == 0 and len(third_results) == 2
+        assert all(item["status"] == "ok" for item in third_results)
+        assert "replaced invalid key with shared admin key for codex-desktop" in rendered_third
+        assert "pm_" not in rendered_third
+        new_codex_key = installer.load_key(key_file, "codex-desktop")
+        assert new_codex_key.startswith("pm_") and new_codex_key != upgraded_key
+        assert service.keys.authenticate(new_codex_key).scopes == ("admin",)
+        try:
+            service.keys.authenticate(upgraded_key)
+            raise AssertionError("replaced shared admin key was not revoked")
+        except UnauthorizedError:
+            pass
+        assert new_codex_key in codex_config.read_text(encoding="utf-8")
+        assert new_codex_key in dsh_credentials.read_text(encoding="utf-8")
+        assert service.keys.authenticate(admin_key).has("admin")
+        assert service.keys.authenticate(android_key).scopes == ("read",)
+        assert rotation_marker in codex_target.read_text(encoding="utf-8")
+        assert rotation_marker in dsh_target.read_text(encoding="utf-8")
         summary_after_sync, bootstrap_after_sync = installer.fetch_bootstrap(
             base, new_codex_key, "codex-desktop"
         )
@@ -1583,6 +1639,17 @@ def test_start_server_script_auto_provisions_and_syncs_known_clients() -> None:
         shared_key = key_lines[0].split("=", 1)[1]
         assert shared_key in (codex_home / "config.toml").read_text(encoding="utf-8")
         assert shared_key in (dsh_home / ".credentials.yaml").read_text(encoding="utf-8")
+        bootstrap_headers = {
+            "X-API-Key": shared_key,
+            "X-Client-Id": "codex-desktop",
+        }
+        shared_bootstrap = httpx.get(
+            f"http://127.0.0.1:{port}/api/bootstrap",
+            headers=bootstrap_headers,
+            timeout=10,
+        ).json()
+        assert shared_bootstrap["permissions"]["scopes"] == ["admin"]
+        assert shared_bootstrap["permissions"]["can"]["admin"] is True
         for target in (codex_home / "AGENTS.md", dsh_home / "AGENTS.md"):
             content = target.read_text(encoding="utf-8-sig")
             assert sum(line.strip() == "<!-- P-MEMORY:GLOBAL:START -->" for line in content.splitlines()) == 1

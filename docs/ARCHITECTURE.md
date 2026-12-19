@@ -135,7 +135,7 @@ SQLite 默认 `unicode61` 不会切分中文词，因此 P-Memory 在写入 `sea
 备份文件 `backups/pmemory-<UTC时间戳>.sqlite3.enc` 是 Fernet 密文，解密后为 canonical JSON：
 
 ```json
-{"manifest": {"format":"pmemory-backup","format_version":1,"created_at":"...","system_version":"0.2.2","schema_version":"2","database_filename":"...","database_sha256":"...","include_secrets":false,"credentials_included":false,"encrypted_file":"...","encrypted_sha256":"..."}, "database": "<SQLite 文件字节的 hex>"}
+{"manifest": {"format":"pmemory-backup","format_version":1,"created_at":"...","system_version":"0.2.3","schema_version":"2","database_filename":"...","database_sha256":"...","include_secrets":false,"credentials_included":false,"encrypted_file":"...","encrypted_sha256":"..."}, "database": "<SQLite 文件字节的 hex>"}
 ```
 
 旁边 `.manifest.json` 保存明文清单（含数据库 SHA-256、密文 SHA-256）。备份不包含 `.secrets/issued-keys.json` 与 `.secrets/backup.key`。默认保留最近 30 份（`PMEMORY_BACKUP_RETENTION`）。
@@ -158,5 +158,10 @@ SQLite 默认 `unicode61` 不会切分中文词，因此 P-Memory 在写入 `sea
 
 - `global-memory` / `client-onboarding` 定义“说一次即永久默认”：托管块写入客户端全局规则后，每个新会话自动 bootstrap、自更新、检索与写收尾日志，无需用户重复提醒。
 - `bootstrap.global_rules_sync` 下发当前全局规则版本、SHA-256、当前实例 `--url`/`--key-file`、独占行起止标记、可直接执行的 `--self-update` 命令与未知客户端回退命令；`onboarding.zero_touch` 列出完整授权、MCP/REST 路径和阻塞条件。
-- `install-client-instructions.py` 支持已知客户端自动定位、幂等替换、`.pmemory.bak`、批量 `--sync-known`、内部最小权限 Key 签发与失效自动替换；即使全局规则正文包含标记文本，也只匹配独占一整行的起止标记，BOM 保留，损坏标记安全失败。Key 只对当前默认本机实例签发，先验证新 Key 再在加锁的 0600 临时文件原子切换并撤销旧 Key，失败自动清理临时文件。所有输出与异常均不包含 Key。
+- `install-client-instructions.py` 支持已知客户端自动定位、幂等替换、`.pmemory.bak`、批量 `--sync-known`、本机 AI 默认 admin Key 签发、低权限 `shared-ai` 自动升级与失效自动替换；只有外部分享才使用低权限 Key。即使全局规则正文包含标记文本，也只匹配独占一整行的起止标记，BOM 保留，损坏标记安全失败。Key 只对当前默认本机实例签发，先验证新 Key 再在加锁的 0600 临时文件原子切换并撤销旧 Key，失败自动清理临时文件。所有输出与异常均不包含 Key。
 - `start-server.ps1` 在服务健康后自动运行 `--sync-known --provision-key`，因此开机启动、服务升级和手动启动都会自动收敛本机客户端；同步失败以非零退出码报告。核心收尾词条禁止改名、弃用、合并或改绑类别，避免原生追加身份失效。MCP `initialize.instructions` 动态读取 DB 中 `global-memory` 与 `client-onboarding`。
+
+## 10. v0.2.3 本机 AI 默认 admin
+
+- 权限策略固定为“受信任本机 AI 默认最高权限，只有外部分享才降权”；`shared-ai` 自动签发为 `admin`。
+- 已有有效低权限 `shared-ai` 会被自动轮换为 admin，更新 Codex/DSH 凭据并撤销旧低权限 Key；`admin` 与 `android-readonly` 不受影响。

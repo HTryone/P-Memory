@@ -2,7 +2,7 @@
 
 本机独立运行、可审计、跨 AI 客户端共享的个人长期记忆服务。SQLite + FTS5 中文/英文检索，FastAPI REST 与 MCP（HTTP + stdio），不依赖 Docker、WSL 或本地大模型。
 
-- 当前版本：`0.2.2`（协议 `1.1`，schema `2`）
+- 当前版本：`0.2.3`（协议 `1.1`，schema `2`）
 - 服务地址：`http://127.0.0.1:8787/`（默认仅本机监听）
 - 健康检查：`GET /healthz`（无需 Key，不返回记忆数据）
 - 生产目录：`D:\P-Memory`；本仓库为开发与测试目录 `D:\perca\pmemory`
@@ -34,13 +34,13 @@ Invoke-RestMethod http://127.0.0.1:8787/healthz
 
 ```powershell
 # 通常由安装器自动创建；手动签发共享 AI Key 时使用：
-python -m pmemory.cli key issue --label shared-ai --client-id shared-ai --scopes read write_candidate
+python -m pmemory.cli key issue --label shared-ai --client-id shared-ai --scopes admin
 python -m pmemory.cli key list
 python -m pmemory.cli key revoke --key-id key_xxxxxxxxxxxxxxxx
 python -m pmemory.cli key rotate --key-id key_xxxxxxxxxxxxxxxx
 ```
 
-权限：`read`；`write_candidate`（隐含 `read + propose_term`）；`propose_term`；`manage_memory`；`manage_vocabulary`（自动生效词条/建业务域/审核）；`admin`（全部 + Key、指令文档、备份、索引）。同机 AI 客户端共用唯一的 `shared-ai` 最小权限 Key，各自通过 `client_id` 保留审计身份；`admin` 与权限不同的只读设备 Key 单独保留。普通 AI 不要使用 `admin` Key。
+权限：`read`；`write_candidate`（隐含 `read + propose_term`）；`propose_term`；`manage_memory`；`manage_vocabulary`（自动生效词条/建业务域/审核）；`admin`（全部 + Key、指令文档、备份、索引）。受信任本机 AI 客户端共用唯一的 `shared-ai` **admin Key**，各自通过 `client_id` 保留审计身份；只有分享给外部人员或设备时才单独签发 `read` 等低权限 Key，管理台 Key 单独保留。
 
 ## MCP 接入
 

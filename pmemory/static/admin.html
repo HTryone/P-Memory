@@ -226,8 +226,8 @@
         <div><label>新 Key 标签</label><input id="keyLabel" placeholder="例如：shared-ai 或只读设备名"></div>
         <div><label>所属 client_id</label><input id="keyClientId" placeholder="例如：shared-ai 或只读设备名"></div>
       </div>
-      <label>Scopes（空格或逗号分隔）</label>
-      <input id="keyScopes" value="read write_candidate">
+      <label>Scopes（本机可信 AI 默认 admin；仅外部分享改用 read 等低权限）</label>
+      <input id="keyScopes" value="admin">
       <div class="row"><button id="issueKeyBtn">签发新 Key</button></div>
       <label>选择 Key 以撤销</label>
       <select id="keySelect"></select>

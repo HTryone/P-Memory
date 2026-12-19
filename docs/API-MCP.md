@@ -48,7 +48,7 @@ Scope：
 
 | 方法 | 路径 | 权限 | 说明 |
 | --- | --- | --- | --- |
-| GET | `/healthz` | 无需 Key | 仅返回 `{"status":"ok","service":"P-Memory","version":"0.2.2"}`，不访问记忆数据 |
+| GET | `/healthz` | 无需 Key | 仅返回 `{"status":"ok","service":"P-Memory","version":"0.2.3"}`，不访问记忆数据 |
 | GET | `/` | 无需 Key | 返回管理台 HTML；实际操作需要输入管理员 Key |
 | GET | `/api/health` | read | 数据库状态、FTS5 integrity-check、记忆/来源/版本/客户端/冲突/审计计数 |
 | GET | `/api/protocol` | read | 系统/协议版本与工具列表 |
@@ -66,7 +66,7 @@ Scope：
 ```json
 {
   "system": "P-Memory",
-  "system_version": "0.2.2",
+  "system_version": "0.2.3",
   "memory_protocol_version": "1.1",
   "schema_version": "2",
   "library_id": "library_personal_001",
@@ -300,11 +300,11 @@ python -m pmemory.mcp_stdio
 7) 规范文档：memory_get_instruction(doc_key) 按需读取 DB 托管文档（vocabulary-guide / memory-migration / correction-guide 等）
 ```
 
-只读验收：`python scripts\verify-client.py --client <client-id> --require-shared-key`（不会写入任何数据；拒绝环境变量或旧分散 Key，并校验 `shared-ai` 最小权限与审计 `client_id`）。
+只读验收：`python scripts\verify-client.py --client <client-id> --require-shared-key`（不会写入任何数据；拒绝环境变量或旧分散 Key，并校验 `shared-ai` 具有本机 AI 默认 `admin` 权限及审计 `client_id`）。
 
 ### 5.5 DB 托管指令文档与默认加载
 
 - `instruction_docs` 表存放规范正文，`instruction_doc_versions` 保存每次修改的版本快照（`PUT /api/instructions/{doc_key}` 或 CLI `python -m pmemory.cli instruction set`）。
 - 内置种子文档：`global-memory`（随 bootstrap 默认下发）、`client-onboarding`、`vocabulary-guide`、`memory-migration`、`correction-guide`。正文支持 `{{client_id}}` 占位符，读取时按当前客户端渲染。
 - 管理台“指令文档（记忆库自动下发）”可直接编辑模板；运行规范以 DB 为准，仓库不再保留重复的客户端规范长文档。
-- 客户端全局规则自更新：`bootstrap.global_rules_sync.command` 自带当前服务 `--url` 与 `--key-file`；未知客户端再追加 `--target <AGENTS.md/CLAUDE.md>`，`--dry-run` 预览。脚本从 bootstrap 拉取 `global_instructions` 正文写入独占行标记的托管块，只替换标记区间并保留 `.pmemory.bak`；BOM 会保留，标记缺失或重复时安全失败不写文件。服务启动脚本自动执行 `--sync-known --provision-key`，仅对当前默认本机实例创建或轮换唯一的共享 `shared-ai` 最小权限 Key：先验证新 Key，再原子替换 Key 文件与 Codex/DSH 凭据，并撤销旧分散 AI Key；`admin`、只读设备 Key 与输出/日志均不受影响且不含明文。MCP `initialize.instructions` 也动态携带 DB 中的全局与接入规范。
+- 客户端全局规则自更新：`bootstrap.global_rules_sync.command` 自带当前服务 `--url` 与 `--key-file`；未知客户端再追加 `--target <AGENTS.md/CLAUDE.md>`，`--dry-run` 预览。脚本从 bootstrap 拉取 `global_instructions` 正文写入独占行标记的托管块，只替换标记区间并保留 `.pmemory.bak`；BOM 会保留，标记缺失或重复时安全失败不写文件。服务启动脚本自动执行 `--sync-known --provision-key`，仅对当前默认本机实例创建或轮换唯一的共享 `shared-ai` admin Key，并自动升级旧低权限 `shared-ai`：先验证新 Key，再原子替换 Key 文件与 Codex/DSH 凭据，并撤销旧分散或低权限 AI Key；管理台 Key、只读设备 Key 与输出/日志均不受影响且不含明文。MCP `initialize.instructions` 也动态携带 DB 中的全局与接入规范。

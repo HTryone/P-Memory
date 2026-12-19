@@ -48,7 +48,7 @@ def load_key_info(
             return matched_client, f"legacy:{client}"
     raise RuntimeError(
         f"No shared-ai or '{client}' key in {key_file}. Run "
-        "scripts\\install-client-instructions.py --sync-known --provision-key to provision the shared least-privilege key."
+        "scripts\\install-client-instructions.py --sync-known --provision-key to provision the shared local-AI admin key."
     )
 
 
@@ -96,13 +96,9 @@ def main() -> int:
         assert permissions["client_id"] == args.client, "audit client_id mismatch"
         if key_source == SHARED_KEY_NAME:
             can = permissions["can"]
-            assert can["read"] and can["write_candidate"] and can["propose_term"], (
-                "shared-ai key lacks required least-privilege scopes"
+            assert can["admin"], (
+                "shared-ai key is not admin; trusted local AI clients must default to admin"
             )
-            assert not any(
-                can[name]
-                for name in ("manage_memory", "manage_vocabulary", "admin")
-            ), "shared-ai key has elevated scopes"
         assert bootstrap["onboarding"]["first_connect_checklist"], "onboarding checklist missing"
         assert bootstrap["onboarding"]["workflows"]["write_memory"], "write workflow missing"
         assert bootstrap["onboarding"]["workflows"].get("closeout_log"), "closeout log workflow missing"
