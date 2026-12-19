@@ -17,7 +17,7 @@ X-API-Key: pm_xxxxxxxx
 X-Client-Id: codex-desktop
 ```
 
-`X-Client-Id` 可选；未提供时使用签发 Key 时绑定的 `client_id`。所有时间字段为带时区的 ISO-8601（推荐 `2026-12-19T08:00:00+08:00` 或 `...Z`），服务端统一转 UTC 存储。
+`X-Client-Id` 可选；未提供时使用签发 Key 时绑定的 `client_id`。使用共享 `shared-ai` Key 时，AI 客户端应始终传自己的 `X-Client-Id`，否则审计身份会记为 `shared-ai`。所有时间字段为带时区的 ISO-8601（推荐 `2026-12-19T08:00:00+08:00` 或 `...Z`），服务端统一转 UTC 存储。
 
 `X-P-Memory-Domain` 可选（MCP stdio 桥接用 `PMEMORY_DOMAIN` / `--domain` 自动发送）：绑定业务域作用域。设置后，bootstrap 的 `compact_index`、`memory_search`、`memory_get_recent`、词表与详情只返回“该业务域 + `general`”；写入默认落入该业务域，显式写其他业务域返回 `403 FORBIDDEN`；`general` 始终可见，用于跨业务偏好和通用规则。不设置时保持全库可见、默认写 `general`。`/api/bootstrap` 与 `/api/first-read` 返回 `domain_scope: {scoped, default_domain, visible_domains, shared_domains, note}`。
 
@@ -48,11 +48,11 @@ Scope：
 
 | 方法 | 路径 | 权限 | 说明 |
 | --- | --- | --- | --- |
-| GET | `/healthz` | 无需 Key | 仅返回 `{"status":"ok","service":"P-Memory","version":"0.2.1"}`，不访问记忆数据 |
+| GET | `/healthz` | 无需 Key | 仅返回 `{"status":"ok","service":"P-Memory","version":"0.2.2"}`，不访问记忆数据 |
 | GET | `/` | 无需 Key | 返回管理台 HTML；实际操作需要输入管理员 Key |
 | GET | `/api/health` | read | 数据库状态、FTS5 integrity-check、记忆/来源/版本/客户端/冲突/审计计数 |
 | GET | `/api/protocol` | read | 系统/协议版本与工具列表 |
-| GET | `/api/bootstrap?compact_limit=100` | read | 系统版本、library_id、分类、类型、状态、19 个工具、读取规则、权限、`domain_scope`、词表、`compact_index`（默认加载 100 条）、`global_instructions`、`instruction_docs`、初始化状态、last_sync_at、next_step；同时 touch 客户端 |
+| GET | `/api/bootstrap?compact_limit=100` | read | 系统版本、library_id、分类、类型、状态、19 个工具、读取规则、权限、`domain_scope`、词表、`compact_index`（默认加载 100 条）、`global_instructions`、`global_rules_sync`、`instruction_docs`、初始化状态、last_sync_at、next_step；同时 touch 客户端 |
 | GET | `/api/first-read?limit=100` | read | 返回 Compact Memory 索引（ACTIVE，按 importance/updated_at 排序，最多 500）及 DB 托管的 `global_instructions` |
 | GET | `/api/instructions` | read | 列出 DB 托管的指令文档元数据（不含正文） |
 | GET | `/api/instructions/{doc_key}` | read | 读取指令文档（`text` 为按客户端渲染后的正文，`template` 为可编辑模板） |
@@ -66,7 +66,7 @@ Scope：
 ```json
 {
   "system": "P-Memory",
-  "system_version": "0.2.1",
+  "system_version": "0.2.2",
   "memory_protocol_version": "1.1",
   "schema_version": "2",
   "library_id": "library_personal_001",
@@ -78,6 +78,7 @@ Scope：
   "compact_index_count": 1,
   "compact_index_limit": 100,
   "global_instructions": {"doc_key": "global-memory", "version": 1, "text": "# P-Memory 全局长期记忆..."},
+  "global_rules_sync": {"required": true, "version": 1, "checksum": "...", "url": "http://127.0.0.1:8787", "key_file": "D:\\P-Memory\\.secrets\\client-keys.txt", "command": "python \"...\" --self-update --provision-key --client-id codex-desktop --url \"http://127.0.0.1:8787\" --key-file \"D:\\P-Memory\\.secrets\\client-keys.txt\""},
   "instruction_docs": [{"doc_key": "global-memory", "version": 1}, {"doc_key": "client-onboarding", "version": 1}],
   "initialization_state": {"database_ready": true, "compact_index_available": true, "compact_index_loaded": true, "global_instructions_loaded": true, "fts5_keyword_search": true, "client": "codex-desktop"},
   "next_step": "Follow global_instructions; register client on first connection; compact_index is already loaded; use memory_search for task recall.",
@@ -219,7 +220,7 @@ Scope：
 
 ```powershell
 $env:PMEMORY_URL = 'http://127.0.0.1:8787'
-$env:PMEMORY_API_KEY = '<从 .secrets/client-keys.txt 读取，勿写入公开配置>'
+$env:PMEMORY_API_KEY = '<程序内部读取 .secrets/client-keys.txt 的 shared-ai= 行，绝不打印或提交>'
 $env:PMEMORY_CLIENT_ID = 'codex-desktop'
 python -m pmemory.mcp_stdio
 ```
@@ -231,16 +232,18 @@ python -m pmemory.mcp_stdio
 ### 4.3 首次接入流程（MCP 客户端提示词/工具编排）
 
 ```text
-1) memory_bootstrap()                       -> 读取 global_instructions、read_rules、permissions、vocabulary、compact_index（默认已加载）、instruction_docs、tools
-2) memory_register_client(client_id, ...)   -> 记录客户端接入（首次接入时）
-3) memory_search(query=当前任务关键词)        -> 获取相关记忆 ID/摘要/分数
-4) memory_get_detail(memory_id)             -> 需要精确事实时展开 detail
-5) memory_get_source(source_id)             -> 需要原文/证据时读取来源归档
-6) memory_get_instruction(doc_key)          -> 需要词表/迁移/纠错等详细规范时按需读取
-7) 对话出现长期有效新信息时 memory_add_candidate(...)
+1) memory_bootstrap()                       -> 读取 global_instructions、global_rules_sync、read_rules、permissions、vocabulary、compact_index、instruction_docs、tools
+2) 执行 global_rules_sync.command           -> 幂等更新本客户端 P-MEMORY 托管块
+3) memory_register_client(client_id, ...)   -> 记录客户端接入（首次接入时）
+4) memory_search(query=当前任务关键词)        -> 获取相关记忆 ID/摘要/分数
+5) memory_get_detail(memory_id)             -> 需要精确事实时展开 detail
+6) memory_get_source(source_id)             -> 需要原文/证据时读取来源归档
+7) memory_get_instruction(doc_key)          -> 需要词表/迁移/纠错等详细规范时按需读取
+8) 对话出现长期有效新信息时 memory_add_candidate(...)
+9) 最终回复前追加 task_closeout_log
 ```
 
-每次新会话都必须重新执行 1、3，因为 AI 会话上下文不保证跨会话保留；不要重复创建用户资料或覆盖已有记忆。客户端全局规则文件只需保留一条“每会话先调用 memory_bootstrap”的托管块（`scripts/install-client-instructions.py` 可自动写入），不再复制长文档。
+每次新会话都必须重新执行 1、2、4，因为 AI 会话上下文不保证跨会话保留；不要重复创建用户资料或覆盖已有记忆。用户只需第一次说“接入 P-Memory”；托管块写入后即成为永久默认，后续无需再次提及。`scripts/install-client-instructions.py` 可自动写入和刷新托管块，不再复制长文档。
 
 ## 5. v0.2.x 自助接入与词表（schema 2 / protocol 1.1）
 
@@ -248,7 +251,7 @@ python -m pmemory.mcp_stdio
 
 - `permissions`：`client_id`、`key_id`、`label`、`scopes`、`effective_scopes`、`can`（read/write_candidate/propose_term/manage_memory/manage_vocabulary/admin）、权限说明。
 - `vocabulary`：`version`、`default_domain`（`general`）、`value_formats`、`dimensions`、`domains`、全部 `ACTIVE` `terms`（含别名、定义、值格式、枚举值、示例）、`counts`。
-- `onboarding`：`summary`、`first_connect_checklist`、`workflows`（write_memory、propose_term、correct_memory、migrate_memories、handle_conflict）、`examples`（add_candidate、propose_term、reclassify、常用 REST）、`key_management`。
+- `onboarding`：`version`、`zero_touch`、`summary`、`first_connect_checklist`、`workflows`（`sync_global_rules`、`write_memory`、`closeout_log`、`propose_term`、`correct_memory`、`migrate_memories`、`domain_scope`、`handle_conflict`）、`examples`（add_candidate、propose_term、reclassify、常用 REST）、`key_management`。
 - `initialization_state.vocabulary_ready / vocabulary_version`；`default_domain`。
 - 顶层字段 `domain` 出现在记忆对象、compact index 与搜索结果中；`memory_search` / `memory_add_candidate` / `memory_get_recent` / `GET /api/memories` 支持可选 `domain` 过滤或指定。
 
@@ -287,20 +290,21 @@ python -m pmemory.mcp_stdio
 ### 5.4 入门流程（与 bootstrap 一致）
 
 ```text
-1) memory_bootstrap()                         -> 完整阅读 global_instructions / onboarding / permissions / vocabulary / compact_index / instruction_docs / tools / examples
-2) memory_register_client(client_id, ...)     -> 注册客户端
-3) memory_search(query=当前任务关键词)         -> 查重与召回（compact_index 已默认加载，无需再单独 first-read）
-4) 写记忆：memory_add_candidate(domain, entity, category, key, value, type, confidence, source_ids, tags, detail, reason)
+1) memory_bootstrap()                         -> 完整阅读 global_instructions / global_rules_sync / onboarding / permissions / vocabulary / compact_index / instruction_docs / tools / examples
+2) 执行 global_rules_sync.command             -> 立即幂等更新本客户端全局规则托管块
+3) memory_register_client(client_id, ...)     -> 注册客户端
+4) memory_search(query=当前任务关键词)         -> 查重与召回（compact_index 已默认加载，无需再单独 first-read）
+5) 写记忆：memory_add_candidate(domain, entity, category, key, value, type, confidence, source_ids, tags, detail, reason)
    - 缺 entity/key：memory_propose_term(...) -> manager 直接 ACTIVE；普通 Key 等待 approve -> 重试 add_candidate
-5) 改错：memory_update（内容）/ memory_reclassify（归类）/ memory_merge（重复）/ memory_restore（回滚）
-6) 规范文档：memory_get_instruction(doc_key) 按需读取 DB 托管文档（vocabulary-guide / memory-migration / correction-guide 等）
+6) 改错：memory_update（内容）/ memory_reclassify（归类）/ memory_merge（重复）/ memory_restore（回滚）
+7) 规范文档：memory_get_instruction(doc_key) 按需读取 DB 托管文档（vocabulary-guide / memory-migration / correction-guide 等）
 ```
 
-只读验收：`python scripts\verify-client.py --client <client>`（不会写入任何数据）。
+只读验收：`python scripts\verify-client.py --client <client-id> --require-shared-key`（不会写入任何数据；拒绝环境变量或旧分散 Key，并校验 `shared-ai` 最小权限与审计 `client_id`）。
 
 ### 5.5 DB 托管指令文档与默认加载
 
 - `instruction_docs` 表存放规范正文，`instruction_doc_versions` 保存每次修改的版本快照（`PUT /api/instructions/{doc_key}` 或 CLI `python -m pmemory.cli instruction set`）。
 - 内置种子文档：`global-memory`（随 bootstrap 默认下发）、`client-onboarding`、`vocabulary-guide`、`memory-migration`、`correction-guide`。正文支持 `{{client_id}}` 占位符，读取时按当前客户端渲染。
 - 管理台“指令文档（记忆库自动下发）”可直接编辑模板；运行规范以 DB 为准，仓库不再保留重复的客户端规范长文档。
-- 客户端全局规则安装：`python scripts\install-client-instructions.py --client codex`（或 `--target` 指定 AGENTS.md/CLAUDE.md 路径，`--dry-run` 预览）；脚本从 bootstrap 拉取 `global_instructions` 正文写入托管块，开局加载即有实际全局内容，并提示每会话调用 bootstrap 获取索引与最新规则。MCP `initialize.instructions` 同样携带全局规则。
+- 客户端全局规则自更新：`bootstrap.global_rules_sync.command` 自带当前服务 `--url` 与 `--key-file`；未知客户端再追加 `--target <AGENTS.md/CLAUDE.md>`，`--dry-run` 预览。脚本从 bootstrap 拉取 `global_instructions` 正文写入独占行标记的托管块，只替换标记区间并保留 `.pmemory.bak`；BOM 会保留，标记缺失或重复时安全失败不写文件。服务启动脚本自动执行 `--sync-known --provision-key`，仅对当前默认本机实例创建或轮换唯一的共享 `shared-ai` 最小权限 Key：先验证新 Key，再原子替换 Key 文件与 Codex/DSH 凭据，并撤销旧分散 AI Key；`admin`、只读设备 Key 与输出/日志均不受影响且不含明文。MCP `initialize.instructions` 也动态携带 DB 中的全局与接入规范。

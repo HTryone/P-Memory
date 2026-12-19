@@ -4,7 +4,12 @@ from typing import Any, Callable
 
 from pmemory import MEMORY_PROTOCOL_VERSION, __version__, SYSTEM_NAME
 from pmemory.errors import AppError, ForbiddenError
-from pmemory.instructions import GLOBAL_MEMORY_INSTRUCTIONS, render_instruction_text
+from pmemory.instructions import (
+    CLIENT_ONBOARDING_DOC_KEY,
+    GLOBAL_MEMORY_DOC_KEY,
+    GLOBAL_MEMORY_INSTRUCTIONS,
+    render_instruction_text,
+)
 from pmemory.security import Principal, VALID_SCOPES
 from pmemory.service import ONBOARDING_INSTRUCTIONS, READ_RULES, TOOLS
 from pmemory.store import DEFAULT_DOMAIN, expand_visible_domains, normalize_domain
@@ -474,6 +479,18 @@ def handle_message(
         params = message.get("params") or {}
         requested = params.get("protocolVersion")
         selected = str(requested) if requested in SUPPORTED_PROTOCOLS else PROTOCOL_VERSION
+        try:
+            global_instructions = str(
+                (service.get_instruction(GLOBAL_MEMORY_DOC_KEY, "any") or {}).get("text") or ""
+            ).strip()
+        except Exception:
+            global_instructions = ""
+        try:
+            onboarding_instructions = str(
+                (service.get_instruction(CLIENT_ONBOARDING_DOC_KEY, "any") or {}).get("text") or ""
+            ).strip()
+        except Exception:
+            onboarding_instructions = ""
         scope = _domain_scope(headers)
         scope_notes = ""
         if scope:
@@ -490,8 +507,9 @@ def handle_message(
                 "capabilities": {"tools": {"listChanged": False}},
                 "serverInfo": {"name": "pmemory", "version": __version__, "title": SYSTEM_NAME},
                 "instructions": (
-                    render_instruction_text(GLOBAL_MEMORY_INSTRUCTIONS, "any")
-                    + "\n\n" + ONBOARDING_INSTRUCTIONS + " " + " ".join(READ_RULES) + scope_notes
+                    (global_instructions or render_instruction_text(GLOBAL_MEMORY_INSTRUCTIONS, "any"))
+                    + "\n\n" + (onboarding_instructions or ONBOARDING_INSTRUCTIONS)
+                    + " " + " ".join(READ_RULES) + scope_notes
                 ),
             },
         }

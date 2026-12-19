@@ -48,4 +48,30 @@ if (-not $ready) {
     if (Test-Path $errLog) { Get-Content -LiteralPath $errLog -Tail 20 }
     exit 1
 }
-Write-Output "started pid=$($process.Id) url=${scheme}://${probeHost}:${port}/"
+$baseUrl = "${scheme}://${probeHost}:${port}"
+$globalSync = 'skipped'
+$exitCode = 0
+if ($env:PMEMORY_SKIP_GLOBAL_SYNC -ne '1') {
+    $installer = Join-Path $root 'scripts\install-client-instructions.py'
+    if (Test-Path -LiteralPath $installer) {
+        $previousErrorAction = $ErrorActionPreference
+        $syncCode = 1
+        try {
+            $ErrorActionPreference = 'Continue'
+            $syncOutput = & $python $installer --url $baseUrl --sync-known --provision-key 2>&1
+            $syncCode = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $previousErrorAction
+        }
+        $syncLog = Join-Path $root 'logs\client-instructions-sync.log'
+        $syncOutput | Set-Content -LiteralPath $syncLog -Encoding utf8
+        if ($syncCode -eq 0) {
+            $globalSync = 'ok'
+        } else {
+            $globalSync = "failed(code=$syncCode)"
+            $exitCode = $syncCode
+        }
+    }
+}
+Write-Output "started pid=$($process.Id) url=${baseUrl}/ global_sync=$globalSync"
+if ($exitCode -ne 0) { exit $exitCode }

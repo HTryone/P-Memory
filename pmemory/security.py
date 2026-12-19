@@ -193,6 +193,22 @@ class KeyManager:
 
         raise NotFoundError("API key not found.")
 
+    def revoke_token(self, raw_key: str, *, client_id: str | None = None) -> dict | None:
+        if not raw_key or not raw_key.startswith(TOKEN_PREFIX):
+            return None
+        key_hash = _sha256(raw_key)
+        with self._lock:
+            document = self._load()
+            record = document["keys"].get(key_hash)
+            if not isinstance(record, dict):
+                return None
+            if client_id is not None and record.get("client_id") != client_id:
+                return None
+            if record.get("revoked_at") is None:
+                record["revoked_at"] = now_iso()
+                self._save(document)
+            return {key: value for key, value in record.items() if key != "key_hash"}
+
 
 def hash_identifier(value: str) -> str:
     return base64.urlsafe_b64encode(hashlib.sha256(value.encode("utf-8")).digest()[:18]).decode("ascii").rstrip("=")

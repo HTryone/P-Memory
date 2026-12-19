@@ -99,7 +99,7 @@ Invoke-RestMethod http://127.0.0.1:8787/healthz
 
      或通过 Tailscale/Cloudflare Tunnel 等私有网络/隧道访问，不要把 `8787` 直接暴露公网。
 2. **Windows 防火墙**：只允许所需私网/隧道/代理端口；不要放行数据库文件共享或管理端口到公网。
-3. **客户端配置**：Android 浏览器或 MCP 客户端把 `PMEMORY_URL` 改为 `https://<域名>`，使用为对应设备单独签发的 Key（例如 `.secrets/client-keys.txt` 中的 `android-readonly`，或新签发的 `read write_candidate` Key）。
+3. **客户端配置**：同机 AI 客户端共用唯一的 `shared-ai` 最小权限 Key，并通过各自的 `client_id` 保留审计身份。远程 Android 浏览器、只读设备或其他权限边界不同的客户端单独签发最小权限 Key（例如 `.secrets/client-keys.txt` 中的 `android-readonly`），不要把本机 `client-keys.txt` 整份复制到远程设备。
 4. **当前验证边界**：已在 Windows 本机验证 HTTP 服务、MCP stdio 与两个独立客户端进程；**尚未在真实 Android 设备或公网 VPS 上完成远程访问实测**。配置 TLS 后请先在局域网用手机浏览器访问 `/healthz` 与 `/`，并确认证书链有效后再使用 Key。
 
 若使用反向代理，请只让可信代理访问后端端口；服务当前直接读取 `X-Forwarded-For` 作为认证失败限流标识，直接暴露给不可信客户端时该头可被伪造。
@@ -110,8 +110,8 @@ Invoke-RestMethod http://127.0.0.1:8787/healthz
 # 首次初始化（新数据库才需要；当前部署已完成，不要重复运行）
 python -m pmemory.cli init --label local-admin
 
-# 签发（明文只输出一次）
-python -m pmemory.cli key issue --label claude-desktop --client-id claude-desktop --scopes read write_candidate
+# 通常由安装器自动创建；手动签发共享 AI Key 时使用（明文只输出一次）
+python -m pmemory.cli key issue --label shared-ai --client-id shared-ai --scopes read write_candidate
 
 # 查看元数据（不显示明文/哈希）
 python -m pmemory.cli key list
@@ -123,8 +123,8 @@ python -m pmemory.cli key revoke --key-id key_xxxxxxxxxxxxxxxx
 python -m pmemory.cli key rotate --key-id key_xxxxxxxxxxxxxxxx
 ```
 
-- 每个客户端独立 Key，禁止多个 AI 共用一个 admin Key。
-- 普通 AI：`read write_candidate`；只读设备：`read`；只有管理台/运维脚本使用 `admin`。
+- 本机 AI 客户端共用唯一的 `shared-ai` 最小权限 Key（`read + write_candidate`），通过各自的 `PMEMORY_CLIENT_ID` / `X-Client-Id` 保留审计身份；禁止任何 AI 使用 `admin` Key。
+- 管理台/运维脚本的 `admin` Key 与权限边界不同的只读设备 Key（如 `android-readonly`）单独保留。
 - Key 签名与 scope 在服务端检查；Key 哈希文件被修改/删除会导致对应 Key 失效，需预留 `issued-keys.json` 的离线备份。
 - 建议每 90 天或怀疑泄露时 `rotate`；离职/下线设备立即 `revoke`。
 
@@ -150,7 +150,7 @@ python scripts\verify-e2e.py
 
 - 升级顺序：代码仓库测试通过 → 备份当前生产库（`scripts\backup.ps1` 或管理台“创建加密备份”）→ 同步代码/静态文件/文档 → 重启服务（`scripts\stop-server.ps1`、`scripts\start-server.ps1`）→ 检查 `/healthz`、`/api/health`（`schema_version=2`、`fts5=ok`、`vocabulary_version`）→ 运行 `python scripts\verify-client.py --client <name>` 做只读接入验收。
 - 旧库启动自动迁移：`memories` 增加 `domain` 列；新建词表表；现有记忆的 `entity/key/tags` 自动回填为 `general` 域的 ACTIVE 词条，不改变原记忆内容/来源/版本。
-- 新客户端接入：签发独立 Key（`python -m pmemory.cli key issue --label <client> --client-id <client> --scopes <...>`），保存到 `.secrets\client-keys.txt`；为客户端全局规则文件安装托管块：`python scripts\install-client-instructions.py --client codex`（或 `--target <AGENTS.md/CLAUDE.md>`，`--dry-run` 预览）。脚本从 bootstrap 拉取 `global_instructions` 正文写入托管块（开局即有全局内容），并提示新会话先调用 `memory_bootstrap`；后者默认包含 `global_instructions`、`compact_index`、`permissions`、`vocabulary`、`instruction_docs`。
+- 新客户端接入：用户只需第一次说“接入 P-Memory”。AI 执行 bootstrap 后运行 `global_rules_sync.command`；脚本自动定位 Codex/DSH/Claude，未知客户端用 `--target`，缺 Key 时用 `--provision-key` 在本机内部创建或轮换唯一的共享 `shared-ai` 最小权限 Key，并同步 Codex/DSH 凭据、撤销旧分散 AI Key。服务启动脚本同时运行 `--sync-known --provision-key`，自动创建缺失托管块并在旧 Key 失效时内部替换且不打印明文。托管块写入后即永久默认，后续新会话无需用户重复提醒。
 - 权限选择：只读→`read`；写候选+提议词条→`write_candidate`；需要纠错→加 `manage_memory`；需要自动登记业务词/建业务域/审核→加 `manage_vocabulary`；`admin` 仅用于密钥/备份/索引等完全管理。
 - 运行规范统一存放在 DB 指令文档库：`global-memory`、`client-onboarding`、`vocabulary-guide`、`memory-migration`、`correction-guide`；用 `python -m pmemory.cli instruction list|show|set` 或管理台“指令文档”维护，`GET /api/instructions/{doc_key}` / MCP `memory_get_instruction` 读取。仓库只保留开发/部署/运维文档，不再保留重复的客户端规范长文档。
 - 管理台新增“词表与归类（Vocabulary）”与“指令文档（记忆库自动下发）”面板：查看/审核/改名/合并/弃用词条、新建业务域、提议新词、重新归类记忆，以及编辑 DB 托管规范模板。
@@ -162,3 +162,10 @@ python scripts\verify-e2e.py
 - `memory_add_candidate` 对该标准身份启用原生追加：首次 `CREATED`，后续将条目写入 `detail.entries` 并生成 `APPEND` 版本，返回 `APPENDED`；不会触发普通候选的同 key 不同值冲突。服务端固定日志类型为 `INFERENCE`，并自动补 `日志` 标签。
 - 生产升级顺序：开发目录 `run-tests.py` 与 `verify-e2e.py` 通过 → 创建并校验加密备份 → 同步代码/测试/文档 → 用管理员 CLI `instruction set` 同步 `default_instruction_docs` → 重启服务 → `verify-client.py` 校验新规则与新工作流 → 重跑 `install-client-instructions.py` 刷新 Codex/DSH 全局托管块。
 - 任务、部署、进度日志只写 P-Memory，不再另建本地工作日志或重复 Markdown；服务自身的 `logs/` 进程/错误日志仍作为运行基础设施保留。
+
+## 10. v0.2.2 零人工接入升级
+
+- 开发验证：`run-tests.py`（13 组）与 `verify-e2e.py` 全部通过；专项覆盖真实 `start-server.ps1` 自动同步、`--self-update`、`--sync-known`、共享 `shared-ai` 收敛、Codex/DSH 凭据同步、旧分散 AI Key 撤销、失效 Key 自动轮换、错误 URL 拒绝、输出无 Key 明文、BOM/独占行标记幂等和保留非托管内容。
+- 生产升级顺序：创建并校验加密备份 → 同步代码/测试/文档 → 用管理员 CLI 更新受影响的 DB 指令文档 → 重启服务。`start-server.ps1` 会自动刷新 Codex/DSH 托管块，无需再手工运行安装器。
+- 验收：`/healthz` 为 `0.2.2`；bootstrap 的 `onboarding.version=1.3`、`global_rules_sync.version == global_instructions.version`；Codex/DSH 托管块已自动变为新版本；两者的凭据使用同一把 `shared-ai` Key；旧 `codex-desktop`、`generic-ai`、`second-ai` 分散 AI Key 已移除并撤销，`admin` 与 `android-readonly` 保留；`scripts/verify-client.py --client codex-desktop --require-shared-key` 与 `scripts/verify-client.py --client generic-ai --require-shared-key` 均通过。
+- 安全边界：自动 provision 仅接受当前默认本机实例的 loopback URL；先签发并验证新 Key，再原子更新 Key 文件与已知客户端凭据并撤销旧 Key。错误端口/远程 URL 返回 401 时不会覆盖现有 Key；BOM 保留，缺失、重复或乱序托管标记会安全失败且不改文件。

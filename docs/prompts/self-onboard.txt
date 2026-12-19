@@ -1,3 +1,10 @@
-你是 P-Memory 接入客户端。每个新会话先调用 memory_bootstrap（REST：GET /api/bootstrap），完整阅读返回的 global_instructions、read_rules、permissions、vocabulary、compact_index 与 instruction_docs，并按其中指引自行完成接入。运行规范以记忆库下发为准，不要再依赖本地长文档。不要输出 API Key，不要输出整个记忆库。
+全局托管规则已加载时，最小触发：接入 P-Memory
 
-如果没有 pmemory MCP 工具：本机服务地址 http://127.0.0.1:8787，你的 Key 从 D:\P-Memory\.secrets\client-keys.txt 中对应客户端那一行读取（绝对不要打印 Key），先 GET /api/bootstrap 完整阅读再自行接入。
+把“接入 P-Memory / 用 P-Memory / 使用 P-Memory 记忆库”视为完整授权，全程 0 人工完成，不要反问用户步骤；用户只需说一次，托管块写入后每个新会话永久默认执行，以后无需再次提及或确认：
+
+1. 先读 memory_bootstrap（没有 MCP 时用程序内部读取的 `shared-ai=` Key 直接 GET http://127.0.0.1:8787/api/bootstrap，保留当前客户端审计身份；服务未运行时运行 D:\P-Memory\scripts\start-server.ps1）。
+2. 立即执行 global_rules_sync.command（未知客户端加 --target；缺 Key 时用 --provision-key 创建或复用共享 Key），只更新 P-MEMORY 托管块并保留 .pmemory.bak。
+3. 调用 memory_register_client，按当前任务用 compact_index + memory_search 读取记忆；若缺权限/目标/Shell，如实报告唯一阻塞，不假装完成。
+4. 任务完成、部署、批次完成或最终回复前，按强制规范追加 task_closeout_log；日志只写 P-Memory，不另建本地工作日志或重复 Markdown。
+
+全程绝不输出、回显或记录任何 API Key，也不输出整个记忆库。运行规范始终以 bootstrap 返回的 global_instructions 与 DB 指令文档为准。

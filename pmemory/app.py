@@ -283,7 +283,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         actor: Principal = Depends(require_read),
     ):
         return service.bootstrap(
-            client(request, actor), actor, compact_limit=compact_limit, domain_scope=domain_scope(request)
+            client(request, actor), actor, compact_limit=compact_limit,
+            domain_scope=domain_scope(request),
+            service_url=str(request.base_url).rstrip("/"),
         )
 
     @app.get("/api/first-read")

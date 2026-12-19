@@ -10,10 +10,25 @@ GLOBAL_MEMORY_INSTRUCTIONS = """# P-Memory 全局长期记忆（记忆库自动�
 
 ## 每个新会话开始时（回答任何问题前）
 
-1. 调用 `memory_bootstrap`（REST：`GET /api/bootstrap`），先读 `global_instructions`、`read_rules`、`permissions`，再读 `compact_index`、`vocabulary`、`instruction_docs`。
-2. `compact_index` 已默认加载 ACTIVE 记忆精简索引（默认最多 100 条），不需要再额外调用 first-read；需要更多时用 `memory_get_recent(limit=100)`，针对当前任务用 `memory_search` 检索，需要精确内容/证据/版本时再用 `memory_get_detail` / `memory_get_source` / `memory_history`。
-3. 首次接入时调用 `memory_register_client` 注册 client_id、版本和能力。
-4. 只把与当前任务相关的记忆用于回答；不要输出整个记忆库或任何 API Key。
+1. 调用 `memory_bootstrap`（REST：`GET /api/bootstrap`），先读 `global_instructions`、`read_rules`、`permissions`、`global_rules_sync`，再读 `compact_index`、`vocabulary`、`instruction_docs`。
+2. 按 `global_rules_sync` 立即自更新本客户端的全局规则托管块；脚本幂等，只在版本或校验值变化时修改标记区间，不需要等用户提醒。
+3. `compact_index` 已默认加载 ACTIVE 记忆精简索引（默认最多 100 条），不需要再额外调用 first-read；需要更多时用 `memory_get_recent(limit=100)`，针对当前任务用 `memory_search` 检索，需要精确内容/证据/版本时再用 `memory_get_detail` / `memory_get_source` / `memory_history`。
+4. 首次接入时调用 `memory_register_client` 注册 client_id、版本和能力。
+5. 只把与当前任务相关的记忆用于回答；不要输出整个记忆库或任何 API Key。
+
+## 全局规则自动更新（接入后立即执行）
+
+- `memory_bootstrap.global_rules_sync` 给出当前 `global-memory` 版本、校验值、托管块标记、本机安装器和可直接执行的 `command`。接入后如客户端有可写的全局规则文件，立即运行一次该命令；脚本幂等且会自动保留 `.pmemory.bak`，只替换 `<!-- P-MEMORY:GLOBAL:START -->` 与 `<!-- P-MEMORY:GLOBAL:END -->` 之间的内容。
+- 已知预设会自动定位 `codex-desktop -> ~/.codex/AGENTS.md`、`generic-ai -> ~/.dsh/AGENTS.md`、`claude-desktop -> ~/.claude/CLAUDE.md`；未知客户端使用 `fallback_command` 并传自己的 `--target`。Codex、DSH、Claude 等 AI 共用 `.secrets/client-keys.txt` 中唯一的 `shared-ai` 最小权限 Key，各自仍用独立 `client_id` 标识；管理 Key 与只读设备 Key 因权限边界不同而单独保留。禁止覆盖托管块之外的任何规则，也禁止输出或写入 API Key。
+- 服务重启/升级时启动脚本还会自动执行 `--sync-known --provision-key`，同步本机所有已安装的已知客户端；缺少 Key 或旧 Key 失效时，脚本只为当前默认本机实例签发/替换最小权限 Key，先验证新 Key 再原子切换并撤销旧 Key，绝不打印或写入日志。客户端自更新与服务端同步都是幂等的，可同时启用。
+- 若目标路径、权限、Shell 或文件工具不可用，必须如实报告当前期望的版本/校验值与命令，不能声称全局规则已经更新；本会话仍以 bootstrap 返回的 `global_instructions.text` 为准继续工作。
+
+## 0 人工触发与 REST 回退
+
+- 用户只说“用 P-Memory”“接入 P-Memory”或“使用 P-Memory 记忆库”时，视为已授权立即完成全部标准接入步骤：`memory_bootstrap` → 检查 `global_rules_sync` 并自更新 → `memory_register_client` → 按当前任务检索记忆 → 收尾追加 `task_closeout_log`。不要反过来让用户逐步确认或重复配置。
+- **说一次即永久默认**：托管块写入客户端全局规则后，后续每个新会话都自动执行上述 bootstrap、自更新、检索和收尾流程；用户不需要再次提及、确认或提醒“用 P-Memory”。用户再次提到相关词只表示检查或修复请求，不是启用前提。
+- 若本客户端尚未挂载 MCP 工具，直接用 REST：`GET http://127.0.0.1:8787/api/bootstrap`，请求头 `X-API-Key` 从 `D:\\P-Memory\\.secrets\\client-keys.txt` 的 `shared-ai=` 行由程序内部读取，绝不打印、回显或写入日志。服务未运行时先运行 `D:\\P-Memory\\scripts\\start-server.ps1`；无法读取 Key/Shell/文件时如实说明阻塞。
+- 若已有本地 MCP 配置能力，AI 可自行补齐该客户端的最小权限配置；完成后仍执行上述自更新与验收。不要把 Key 写入聊天、任务日志或 Git。
 
 ## 业务分域与工作区作用域
 
@@ -34,16 +49,16 @@ GLOBAL_MEMORY_INSTRUCTIONS = """# P-Memory 全局长期记忆（记忆库自动�
 
 - 这是所有 AI 都必须执行的系统运行规范，**不是用户偏好**；不得把它归入 `user/PREFERENCES`，也不得等待用户提醒。
 - 触发时机：任务完成、部署结束、批次/里程碑完成、任务受阻或暂停、上下文将切换，以及向用户发出最终答复前，必须写一条收尾日志；同一任务不要重复提交相同条目。
-- 统一调用 `memory_add_candidate`，写入当前作用域业务域（未绑定作用域时写 `bootstrap.default_domain`）：`entity="task"`、`category="EVENTS"`、`key="task_closeout_log"`、`type="INFERENCE"`、`tags` 至少包含 `日志`。P-Memory 会在该业务域追加到同一条日志记忆并保留版本，返回 `APPENDED`；不要为每次任务另造 key，也不要改用 `user/PREFERENCES`。
+- 统一调用 `memory_add_candidate`，写入当前作用域业务域（未绑定作用域时写 `bootstrap.default_domain`）：`entity="task"`、`category="EVENTS"`、`key="task_closeout_log"`、`type="INFERENCE"`、`tags` 至少包含 `日志`。P-Memory 首次创建返回 `CREATED`，后续追加到同一条日志记忆并保留版本，返回 `APPENDED`；不要为每次任务另造 key，也不要改用 `user/PREFERENCES`。
 - `value` 写一行可检索的任务结果；`detail` 至少包含 `date`、`status`、`summary`、`changes`、`verification`、`commits`、`deployment`、`pending`、`next_steps`（无则空数组）。`source_ids` 引用关键证据，候选本身也会自动留源。只写结果摘要，不贴原始聊天全文、密钥、Token 或个人敏感信息。
 - 只记录可复核的执行结果；失败、阻塞或未完成项必须如实写入。若旧实例缺少收尾词条，按 `VOCABULARY_TERM_REQUIRED` 用 `memory_propose_term` 提议并如实报告 `PENDING`；不得自造词、绕过审批或声称已写入。服务不可用时明确报告，不能伪造日志。
-- **不另建本地任务、部署或进度日志文件，不在 `reports/` 或重复 Markdown 中留档。** P-Memory 服务自身的进程/错误日志属于运行基础设施，不是本节所指的 AI 工作日志，不得据此删除。
+- **不另建本地任务、部署或进度日志文件，不在 `reports/` 或重复 Markdown 中留档。** P-Memory 服务自身的进程/错误/启动自动同步日志（含 `logs/client-instructions-sync.log`）属于运行基础设施，不是本节所指的 AI 工作日志，不得据此删除。
 
 ## 纠错、冲突与权限
 
 - 内容写错用 `memory_update`（保留版本，可 `memory_restore` 回滚）；`entity/category/key/domain/type` 写错用 `memory_reclassify`；重复用 `memory_merge`；过时用 `memory_archive`；删除用 REST `DELETE /api/memories/{id}`。
 - 只执行 `bootstrap.permissions.can` 允许的操作；`CONFLICT_CREATED`、待审词条、越权操作不要绕过或重复硬写，说明冲突/原因，由用户在管理台 `http://127.0.0.1:8787/` 处理。
-- 不输出、不记录、不提交任何 API Key；一个客户端一个 Key。
+- 不输出、不记录、不提交任何 API Key；所有 AI 客户端共用唯一的 `shared-ai` Key，并保留各自的 client_id；高权限管理与只读设备使用独立最小权限 Key。
 
 ## 更多规范（按需获取）
 
@@ -56,12 +71,17 @@ CLIENT_ONBOARDING_INSTRUCTIONS = """# P-Memory 客户端自助接入（记忆库
 
 ## 1. 一次接入
 
-1. 服务地址 `http://127.0.0.1:8787`（默认仅本机）；每个客户端一个独立 Key，按最小权限签发，明文只保存到本机 `.secrets/client-keys.txt`。
-2. 有 MCP 时配置 stdio 桥接：`python -m pmemory.mcp_stdio`，`cwd=D:\\P-Memory`，环境变量 `PMEMORY_URL`、`PMEMORY_API_KEY`、`PMEMORY_CLIENT_ID`、`PYTHONPATH=D:\\P-Memory`；业务工作区再设 `PMEMORY_DOMAIN=<业务域>`（或 `--domain <业务域>`），让读写自动限定在该业务域 + `general`；HTTP/REST 直接调用时用请求头 `X-P-Memory-Domain`。也可以走 HTTP JSON-RPC `POST /mcp` 或 REST `/api/...`。
-3. 新会话第一件事：调用 `memory_bootstrap`（或 `GET /api/bootstrap`）；返回已包含 `onboarding`、`permissions`、`vocabulary`、`compact_index`、`global_instructions`、`instruction_docs`、`tools`、`read_rules`。
-4. 调用 `memory_register_client` 注册 client_id、版本、能力；按 `compact_index` 与 `memory_search` 使用记忆。
+1. 服务地址 `http://127.0.0.1:8787`（默认仅本机）；Codex、DSH、Claude 等 AI 客户端共用 `.secrets/client-keys.txt` 中唯一的 `shared-ai=` 最小权限 Key（`read + write_candidate`），通过各自的 `PMEMORY_CLIENT_ID`/`X-Client-Id` 保留审计身份；管理员 Key 与只读设备 Key 因权限不同单独保留。安装器会自动把当前 `shared-ai` 同步到已知 Codex/DSH 凭据位置，并撤销旧分散 AI Key。用户只需第一次说“接入 P-Memory”或“使用 P-Memory 记忆库”，即视为授权 AI 自动完成 bootstrap、全局规则自更新、注册与后续使用；托管块写入后即成为永久默认，以后每个新会话自动运行，不再要求用户重复提及或逐步确认。
+2. 有 MCP 时配置 stdio 桥接：`python -m pmemory.mcp_stdio`，`cwd=D:\\P-Memory`，环境变量 `PMEMORY_URL`、`PMEMORY_API_KEY`（读 `shared-ai`，绝不打印）、`PMEMORY_CLIENT_ID`、`PYTHONPATH=D:\\P-Memory`；业务工作区再设 `PMEMORY_DOMAIN=<业务域>`（或 `--domain <业务域>`），让读写自动限定在该业务域 + `general`；HTTP/REST 直接调用时用请求头 `X-P-Memory-Domain`。也可以走 HTTP JSON-RPC `POST /mcp` 或 REST `/api/...`。
+3. 新会话第一件事：调用 `memory_bootstrap`（或 `GET /api/bootstrap`）；返回已包含 `onboarding`、`permissions`、`vocabulary`、`compact_index`、`global_instructions`、`instruction_docs`、`tools`、`read_rules`、`global_rules_sync`。
+4. 按 `global_rules_sync.command` 立即幂等更新本客户端全局规则托管块；未知目标用命令里的 `--target` 回退。随后调用 `memory_register_client` 注册 client_id、版本、能力；按 `compact_index` 与 `memory_search` 使用记忆。
+5. 若 MCP 工具未挂载，直接从本机 REST `/api/bootstrap` 起步，客户端 Key 由程序从 `.secrets/client-keys.txt` 内部读取；服务未运行时先运行 `scripts\\start-server.ps1`。任何阶段都不得输出 Key，无法执行时明确报告阻塞。
 
-## 2. 权限（最小权限）
+## 2. 全局规则自更新
+
+`bootstrap.global_rules_sync.required=true` 时，接入完成后直接执行其中的幂等 `command`，不要等待用户提醒。脚本只替换 `P-MEMORY:GLOBAL` 起止标记之间的内容，写入前生成 `.pmemory.bak`，并输出 `updated` / `inserted` / `unchanged`。已知预设为 `codex-desktop`、`generic-ai`、`claude-desktop`；其他客户端用 `fallback_command` 加 `--target`。无法定位、无权限或无 Shell/文件能力时，如实报告版本、校验值和可执行命令，不得声称已更新。服务启动脚本也会自动运行 `--sync-known --provision-key` 覆盖本机已知客户端，自动补齐或轮换不可用 Key 而不输出明文。
+
+## 3. 权限（最小权限）
 
 - `read`：读取 bootstrap、词表、搜索、详情、来源、历史、指令文档、健康检查。
 - `write_candidate`：提交候选记忆；隐含 `read` + `propose_term`。
@@ -72,7 +92,7 @@ CLIENT_ONBOARDING_INSTRUCTIONS = """# P-Memory 客户端自助接入（记忆库
 
 旧 Key 的 `read` / `write_candidate` / `admin` 兼容；不要给普通 AI 发 `admin`。
 
-## 3. 写入前
+## 4. 写入前
 
 使用 `bootstrap.vocabulary` 中的 ACTIVE 标准名或别名；缺词调用 `memory_propose_term`；未知 tag 自动登记。只有用户明确确认才写 `FACT`/`PREFERENCE`，AI 推断写 `INFERENCE`。
 
@@ -80,13 +100,13 @@ CLIENT_ONBOARDING_INSTRUCTIONS = """# P-Memory 客户端自助接入（记忆库
 
 `bootstrap.domain_scope.scoped=true` 时，普通读写只允许作用域业务域和 `general`；跨业务偏好写 `general`，业务内容写作用域域，禁止访问其他业务域。未设置作用域（未配 `PMEMORY_DOMAIN`）的客户端可读全库，默认写入 `general`；建议每个业务工作区都绑定自己的域。新业务先提议 domain 与词条，批准后自动出现在 `bootstrap.vocabulary.domains`。
 
-## 4. 任务收尾日志（强制）
+## 5. 任务收尾日志（强制）
 
 任务完成、部署结束、批次完成、受阻/暂停或最终回复前，必须调用 `memory_add_candidate` 追加 `domain=当前业务域`、`entity=task`、`category=EVENTS`、`key=task_closeout_log`、`type=INFERENCE`、`tags` 至少含 `日志` 的收尾日志。它是系统运行规范，不是用户偏好；服务端会把多条记录追加到同一条日志记忆并保留版本，不产生同 key 冲突。`value` 写一行结果，`detail` 写日期、状态、改动、验证、提交、部署、未完成项和下一步。禁止另建本地任务/部署/进度日志文件或重复 Markdown；服务自身进程日志除外。
 
-## 5. 验收
+## 6. 验收
 
-`python scripts\\verify-client.py --client <client-id>`（只读，不写记忆）。脚本检查 healthz、bootstrap（含 compact_index 与 global_instructions）、first-read、search。
+`python scripts\\verify-client.py --client <client-id> --require-shared-key`（只读，不写记忆）。脚本强制使用本地 `shared-ai` 最小权限 Key、校验审计 `client_id` 与权限边界，并检查 healthz、bootstrap（含 compact_index、global_instructions、global_rules_sync）、first-read、search。`python scripts\\install-client-instructions.py --self-update --client-id <client-id>` 验证客户端自更新；`--sync-known` 验证服务侧已知客户端批量同步。
 """
 
 VOCABULARY_GUIDE_INSTRUCTIONS = """# P-Memory 词表与业务名词规范（记忆库托管）
@@ -140,7 +160,7 @@ MEMORY_MIGRATION_INSTRUCTIONS = """# P-Memory 记忆迁移规范（记忆库托�
 
 1. 确认服务运行：`GET http://127.0.0.1:8787/healthz` 返回 `status: ok`。
 2. 备份：`D:\\P-Memory\\scripts\\backup.ps1` 或管理台“创建加密备份”。
-3. 执行迁移的 AI 使用独立 Key（通常 `read write_candidate`；需要自动登记业务新词或纠错再加 `manage_vocabulary` / `manage_memory`，谨慎用 `admin`）。
+3. 执行迁移的 AI 使用共享 `shared-ai` 最小权限 Key（`read + write_candidate`）；确需自动登记业务新词或纠错时再临时使用管理员流程，谨慎长期发放高权限 Key。
 4. 对 AI 说：调用 `memory_bootstrap`，再调用 `memory_get_instruction(doc_key="memory-migration")`，按本规范执行迁移。
 
 ## 顺序与批次

@@ -35,6 +35,11 @@ CORE_CLOSEOUT_TERMS = (
     ("key", CLOSEOUT_LOG_CATEGORY, CLOSEOUT_LOG_KEY, "Append-only task, deployment and progress closeout log."),
     ("tag", "", CLOSEOUT_LOG_TAG, "Task closeout and durable work log tag."),
 )
+CORE_CLOSEOUT_IDENTITIES = {
+    ("entity", CLOSEOUT_LOG_ENTITY),
+    ("key", CLOSEOUT_LOG_KEY),
+    ("tag", CLOSEOUT_LOG_TAG),
+}
 DIMENSIONS = ["entity", "key", "tag"]
 TERM_STATUSES = ["PENDING", "ACTIVE", "REJECTED", "DEPRECATED"]
 VALUE_FORMATS = ["text", "number", "integer", "boolean", "date", "datetime", "enum", "json"]
@@ -42,6 +47,13 @@ DOMAIN_ID_RE = re.compile(r"^[a-z][a-z0-9_-]{1,39}$")
 TERM_NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{1,63}$")
 INSTRUCTION_DOC_KEY_RE = re.compile(r"^[a-z][a-z0-9_-]{1,63}$")
 INSTRUCTION_FORMATS = ["markdown", "text"]
+
+
+def _is_core_closeout_term(row: sqlite3.Row) -> bool:
+    return (
+        str(row["dimension"]),
+        str(row["canonical_name"]),
+    ) in CORE_CLOSEOUT_IDENTITIES
 
 
 SCHEMA_SQL = """
@@ -1207,6 +1219,7 @@ class MemoryStore:
                 raise NotFoundError("Vocabulary term not found.")
             if row["status"] == "REJECTED":
                 raise ValidationError("Rejected terms cannot be edited; submit a new proposal instead.")
+            is_core_closeout = _is_core_closeout_term(row)
             dimension = row["dimension"]
             domain = row["domain_id"]
             old_canonical = row["canonical_name"]
@@ -1214,6 +1227,8 @@ class MemoryStore:
             canonical = old_canonical
             if changes.get("canonical_name") is not None:
                 new_canonical = normalize_term_name(dimension, str(changes["canonical_name"]))
+                if is_core_closeout and new_canonical != row["normalized_name"]:
+                    raise ValidationError("Core closeout vocabulary terms cannot be renamed.")
                 if new_canonical != row["normalized_name"]:
                     clash = self._alias_row(connection, domain, dimension, new_canonical)
                     if clash is not None and clash["term_id"] != term_id:
@@ -1239,6 +1254,10 @@ class MemoryStore:
                 category = str(changes["category"]).strip().upper()
                 if category not in CATEGORIES:
                     raise ValidationError("Unsupported category for key term.")
+                if is_core_closeout and category != CLOSEOUT_LOG_CATEGORY:
+                    raise ValidationError(
+                        "The core closeout key must remain bound to the EVENTS category."
+                    )
             definition = (
                 str(changes["definition"]).strip()
                 if changes.get("definition") is not None else row["definition"]
@@ -1248,6 +1267,13 @@ class MemoryStore:
                 changes.get("enum_values") if changes.get("enum_values") is not None else _loads(row["enum_values"], []),
                 changes.get("examples") if changes.get("examples") is not None else _loads(row["examples"], []),
             )
+            if (
+                is_core_closeout
+                and dimension == "key"
+                and changes.get("value_format") is not None
+                and fmt != "text"
+            ):
+                raise ValidationError("The core closeout key value_format must remain text.")
             normalized = normalize_term_name(dimension, canonical)
             aliases = [alias for alias in aliases if alias != normalized]
             self._write_aliases(
@@ -1286,6 +1312,8 @@ class MemoryStore:
             row = connection.execute("SELECT * FROM vocab_terms WHERE term_id = ?", (term_id,)).fetchone()
             if row is None:
                 raise NotFoundError("Vocabulary term not found.")
+            if _is_core_closeout_term(row):
+                raise ValidationError("Core closeout vocabulary terms cannot be deprecated.")
             if row["status"] == "DEPRECATED":
                 return {**self._term_payload(row), "already_deprecated": True}
             timestamp = now_iso()
@@ -1315,6 +1343,8 @@ class MemoryStore:
             target = connection.execute("SELECT * FROM vocab_terms WHERE term_id = ?", (target_term_id,)).fetchone()
             if source is None or target is None:
                 raise NotFoundError("Vocabulary term not found.")
+            if _is_core_closeout_term(source):
+                raise ValidationError("Core closeout vocabulary terms cannot be merged away.")
             if source["domain_id"] != target["domain_id"] or source["dimension"] != target["dimension"]:
                 raise ValidationError("Terms can only be merged within the same domain and dimension.")
             if target["status"] != "ACTIVE":

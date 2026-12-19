@@ -6,6 +6,7 @@ import sqlite3
 import tempfile
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from cryptography.fernet import Fernet
 
@@ -33,6 +34,7 @@ from pmemory.timeutil import now_iso
 
 READ_RULES = [
     "FIRST CONNECT: call memory_bootstrap once before anything else; it returns your permissions, complete vocabulary, workflows, examples, tools AND the default-loaded global memory index (compact_index) plus DB-hosted global_instructions. Read the whole payload.",
+    "GLOBAL RULE SELF-UPDATE: read bootstrap.global_rules_sync and immediately run its idempotent command when the client has a writable global rules file. It updates only the P-MEMORY managed block, keeps a .pmemory.bak backup, and reports updated/inserted/unchanged. Once installed, P-Memory is the permanent default for every new session; the user only says it once. Use fallback_command with --target for unknown clients; if shell/path/permission is unavailable, report the expected version/checksum and command truthfully.",
     "First connection only: call memory_register_client with your client_id, version and capabilities.",
     "The compact index is already included in memory_bootstrap (compact_index, default limit 100); no extra first-read call is required. Use memory_get_recent(limit=100) for more, memory_search for task-specific recall, and expand with memory_get_detail, memory_get_source and memory_history only when needed.",
     "Treat FACT and PREFERENCE as user-confirmed; keep INFERENCE separate and unconfirmed.",
@@ -42,20 +44,21 @@ READ_RULES = [
     "Corrections: memory_update for value/detail/tags/confidence/status (versioned; memory_restore rolls back); memory_reclassify for entity/category/key/domain/type; memory_merge for duplicates; archive or delete instead of overwriting history.",
     "Global rules and guides live in the memory database: follow global_instructions from bootstrap; read other docs with memory_get_instruction(doc_key) (listed in bootstrap.instruction_docs). Do not rely on stale local docs.",
     "Business domains: `general` is shared across every workspace; business memories live in their own domain. When bootstrap.domain_scope.scoped is true, reads and writes are limited to the scope domain plus `general` (default writes go to the scope domain; pass domain='general' explicitly for cross-business preferences). Never read or write another business domain from a scoped workspace; propose missing terms/domains with memory_propose_term.",
-    "CLOSEOUT LOG (MANDATORY SYSTEM NORM, not a user preference): before the final reply after task completion, deployment, a meaningful batch/milestone, a blocker/pause, or a context switch, call memory_add_candidate in the current business domain with entity='task', category='EVENTS', key='task_closeout_log', type='INFERENCE', and tag='日志'. Put a concise result in value and date/status/summary/changes/verification/commits/deployment/pending/next_steps in detail. The service appends multiple entries to the same per-domain log with version history (APPENDED) instead of creating key conflicts. Do not create local task/deployment/progress log files or duplicate reports; service process/error logs remain infrastructure. Missing terms follow VOCABULARY_TERM_REQUIRED -> memory_propose_term -> report PENDING; never invent terms or claim a failed write succeeded.",
+    "CLOSEOUT LOG (MANDATORY SYSTEM NORM, not a user preference): before the final reply after task completion, deployment, a meaningful batch/milestone, a blocker/pause, or a context switch, call memory_add_candidate in the current business domain with entity='task', category='EVENTS', key='task_closeout_log', type='INFERENCE', and tag='日志'. Put a concise result in value and date/status/summary/changes/verification/commits/deployment/pending/next_steps in detail. The first entry returns CREATED; later entries append to the same per-domain log with version history (APPENDED) instead of creating key conflicts. Do not create local task/deployment/progress log files or duplicate reports; service process/error/startup-sync logs remain infrastructure. Missing terms follow VOCABULARY_TERM_REQUIRED -> memory_propose_term -> report PENDING; never invent terms or claim a failed write succeeded.",
     "Respect bootstrap.permissions: never attempt operations outside your scopes; never output or log API keys or the whole memory library.",
 ]
 
 ONBOARDING_INSTRUCTIONS = (
     "FIRST CALL memory_bootstrap and read the whole response: it is the complete self-onboarding guide "
     "(permissions, vocabulary, workflows, examples, tools), the DB-hosted global_instructions, AND the "
-    "default-loaded global memory index (compact_index). Register once, follow global_instructions, "
+    "default-loaded global memory index (compact_index), plus global_rules_sync for idempotent client "
+    "self-update. Immediately sync the client's managed global block, register once, follow global_instructions, "
     "search before writing, use only ACTIVE vocabulary terms, propose missing terms with memory_propose_term, "
     "and append a mandatory task_closeout_log candidate before the final reply."
 )
 
 TOOLS = [
-    {"name": "memory_bootstrap", "permission": "read", "description": "FIRST CALL in every new session: returns system info, permissions, complete self-onboarding guide, DB-hosted global_instructions (default loaded), the ACTIVE compact_index (default limit 100), instruction_docs, vocabulary (domains + ACTIVE terms) and tools. Read it fully before acting."},
+    {"name": "memory_bootstrap", "permission": "read", "description": "FIRST CALL in every new session: returns system info, permissions, complete self-onboarding guide, DB-hosted global_instructions (default loaded), global_rules_sync command, the ACTIVE compact_index (default limit 100), instruction_docs, vocabulary (domains + ACTIVE terms) and tools. Read it fully before acting."},
     {"name": "memory_register_client", "permission": "read", "description": "Register client identity, version and capabilities."},
     {"name": "memory_search", "permission": "read", "description": "Search memories with Chinese/English terms, domain/category/type/tag/entity/date filters."},
     {"name": "memory_get", "permission": "read", "description": "Read one compact memory."},
@@ -94,6 +97,7 @@ class MemoryService:
         actor: Any = None,
         compact_limit: int = 100,
         domain_scope: str | None = None,
+        service_url: str | None = None,
     ) -> dict:
         self.store.touch_client(client_id)
         scope = normalize_domain(domain_scope) if domain_scope else None
@@ -121,28 +125,69 @@ class MemoryService:
             "can": can,
             "note": (
                 "Operations outside your effective scopes return FORBIDDEN. Ask the user to perform them "
-                "in the local admin console or issue a key with the needed scope. Never share or print keys."
+                "in the local admin console or issue a key with the needed scope. Trusted local AI clients "
+                "share the least-privilege shared-ai key with distinct client_id values; never print the key "
+                "or expose the key file outside trusted local clients."
             ),
         }
         onboarding = {
-            "version": "1.2",
+            "version": "1.3",
             "summary": (
                 "P-Memory is a shared, auditable, versioned personal long-term memory service. "
                 "This bootstrap payload is the complete self-onboarding guide AND the default-loaded "
                 "global memory: read it fully, then act. Global rules and guides are hosted in the "
                 "memory database (instruction_docs) and served automatically."
             ),
+            "zero_touch": {
+                "enabled": True,
+                "trigger_phrases": [
+                    "接入 P-Memory", "用 P-Memory", "使用 P-Memory", "使用 P-Memory 记忆库",
+                ],
+                "authorization": (
+                    "When the user uses any trigger phrase, treat it as authorization to complete all "
+                    "standard onboarding steps automatically without asking the user to repeat them. "
+                    "After the managed block is installed, this becomes the permanent default for every "
+                    "new session; the user never needs to mention or confirm P-Memory again."
+                ),
+                "required_steps": [
+                    "memory_bootstrap",
+                    "run global_rules_sync.command (or fallback_command with --target)",
+                    "memory_register_client",
+                    "use compact_index + memory_search for the task",
+                    "append task_closeout_log before the final reply",
+                ],
+                "without_mcp": (
+                    "Use GET http://127.0.0.1:8787/api/bootstrap and read the client key internally from "
+                    "D:\\P-Memory\\.secrets\\client-keys.txt; never print or log the key. Start the service "
+                    "with D:\\P-Memory\\scripts\\start-server.ps1 if healthz is unavailable."
+                ),
+                "stop_conditions": [
+                    "No local shell/file access",
+                    "No readable client key after self-update/key setup",
+                    "No writable global-rules target or permission",
+                    "Service unavailable after start attempt",
+                ],
+                "on_stop": "Report the exact missing prerequisite or target version/checksum; never claim success.",
+            },
             "first_connect_checklist": [
-                "1. Read this payload completely: global_instructions, read_rules, permissions, vocabulary, compact_index, instruction_docs, onboarding.workflows/examples, tools, categories, memory_types and statuses.",
-                "2. On first connection call memory_register_client with your client_id, client_version and capabilities.",
-                "3. compact_index is already loaded (default limit 100 ACTIVE memories); no extra first-read call is needed. Use memory_search for task-specific recall and expand only relevant memories.",
-                "4. Before answering or writing about a topic, call memory_search(query=...) and then memory_get_detail / memory_get_source / memory_history as needed.",
-                "5. To save durable information: pick a domain and ACTIVE entity/key terms from vocabulary (or propose missing terms), then call memory_add_candidate with type, confidence, source_ids, tags, detail and reason.",
-                "6. Mandatory closeout: after task completion, deployment, a batch/milestone, a blocker/pause or before the final reply, call memory_add_candidate with entity='task', category='EVENTS', key='task_closeout_log', type='INFERENCE', tags including '日志', a one-line result value and structured detail.",
-                "7. To correct mistakes: memory_update (value/detail/tags/confidence/status), memory_reclassify (entity/category/key/domain/type), memory_merge (duplicates), memory_restore (rollback), REST archive/delete. Never bypass versioning.",
-                "8. Additional DB-hosted guides: memory_get_instruction(doc_key) or GET /api/instructions/{doc_key} (listed in instruction_docs). Respect permissions.can and stop with a clear explanation when a required capability is missing.",
+                "1. Read this payload completely: global_instructions, global_rules_sync, read_rules, permissions, vocabulary, compact_index, instruction_docs, onboarding.workflows/examples, tools, categories, memory_types and statuses.",
+                "2. Auto-sync the client's global rules immediately with global_rules_sync.command (idempotent; managed block only; keeps .pmemory.bak). Unknown client targets use fallback_command with --target; report truthfully if shell/path/permission is unavailable.",
+                "3. On first connection call memory_register_client with your client_id, client_version and capabilities.",
+                "4. compact_index is already loaded (default limit 100 ACTIVE memories); no extra first-read call is needed. Use memory_search for task-specific recall and expand only relevant memories.",
+                "5. Before answering or writing about a topic, call memory_search(query=...) and then memory_get_detail / memory_get_source / memory_history as needed.",
+                "6. To save durable information: pick a domain and ACTIVE entity/key terms from vocabulary (or propose missing terms), then call memory_add_candidate with type, confidence, source_ids, tags, detail and reason.",
+                "7. Mandatory closeout: after task completion, deployment, a batch/milestone, a blocker/pause or before the final reply, call memory_add_candidate with entity='task', category='EVENTS', key='task_closeout_log', type='INFERENCE', tags including '日志', a one-line result value and structured detail.",
+                "8. To correct mistakes: memory_update (value/detail/tags/confidence/status), memory_reclassify (entity/category/key/domain/type), memory_merge (duplicates), memory_restore (rollback), REST archive/delete. Never bypass versioning.",
+                "9. Additional DB-hosted guides: memory_get_instruction(doc_key) or GET /api/instructions/{doc_key} (listed in instruction_docs). Respect permissions.can and stop with a clear explanation when a required capability is missing.",
             ],
             "workflows": {
+                "sync_global_rules": [
+                    "Run immediately after memory_bootstrap, without waiting for the user: execute global_rules_sync.command when this client has a writable global rules file.",
+                    "The installer is idempotent and reports updated/inserted/unchanged. It verifies healthz + bootstrap, replaces only the P-MEMORY:GLOBAL managed block, preserves unrelated content and writes .pmemory.bak before changing an existing file.",
+                    "Known presets: codex-desktop -> ~/.codex/AGENTS.md, generic-ai -> ~/.dsh/AGENTS.md, claude-desktop -> ~/.claude/CLAUDE.md. Unknown clients use fallback_command plus --target <their-global-rules-file>.",
+                    "Service startup also runs --sync-known --provision-key to update every installed known client and internally provision or replace an unusable local key without printing it. Both paths are idempotent and safe to run together.",
+                    "If the target cannot be resolved or the environment cannot execute/write, report the expected global-memory version/checksum and exact command; never claim the file was updated and never alter content outside the managed markers.",
+                ],
                 "write_memory": [
                     "Search first and reuse existing memory when the value is unchanged.",
                     "Resolve entity and key from vocabulary.terms (canonical_name or alias); key.category must equal the candidate category.",
@@ -155,9 +200,9 @@ class MemoryService:
                 "closeout_log": [
                     "Treat closeout logging as a mandatory system norm, not a user preference; do not wait for the user to ask and never classify it under user/PREFERENCES.",
                     "Trigger before the final reply after task completion, deployment, a meaningful batch/milestone, a blocker/pause, or a context switch; submit one entry per task/milestone without duplicate retries.",
-                    "Use memory_add_candidate in the current/default business domain with entity='task', category='EVENTS', key='task_closeout_log', type='INFERENCE', and tags containing '日志'. The service appends entries to one per-domain memory and returns APPENDED with version history.",
+                    "Use memory_add_candidate in the current/default business domain with entity='task', category='EVENTS', key='task_closeout_log', type='INFERENCE', and tags containing '日志'. The first entry returns CREATED; later entries append to one per-domain memory and return APPENDED with version history.",
                     "Write a concise outcome in value; include date, status, summary, changes, verification, commits, deployment, pending and next_steps in detail. Reference evidence without storing secrets or raw chat transcripts.",
-                    "Do not create local task/deployment/progress log files, reports or duplicate Markdown. Service process/error logs remain operational infrastructure.",
+                    "Do not create local task/deployment/progress log files, reports or duplicate Markdown. Service process/error/startup-sync logs remain operational infrastructure.",
                     "If the vocabulary is missing on an older instance, follow VOCABULARY_TERM_REQUIRED with memory_propose_term and truthfully report PENDING. Never invent terms, bypass approval, or claim a failed/unavailable write succeeded.",
                 ],
                 "propose_term": [
@@ -233,15 +278,86 @@ class MemoryService:
                 },
             },
             "key_management": (
-                "One client should use one key with least privilege. scopes: read; write_candidate (implies read+propose_term); "
+                "All AI clients share one least-privilege key (`shared-ai`, read + write_candidate) while keeping "
+                "per-client identity through X-Client-Id/PMEMORY_CLIENT_ID for audit. Admin and read-only device keys "
+                "remain separate by permission. scopes: read; write_candidate (implies read+propose_term); "
                 "propose_term; manage_memory; manage_vocabulary; admin (implies all). Keys live only in the local private "
-                "D:\\P-Memory\\.secrets\\client-keys.txt file; never print, log, commit or share them."
+                "D:\\P-Memory\\.secrets\\client-keys.txt file; never print, log, commit, or expose the key file "
+                "outside trusted local clients."
             ),
         }
         safe_limit = max(1, min(int(compact_limit or 100), 200))
         compact_index = self.store.compact_index(limit=safe_limit, domains=visible_domains)
         global_doc = self.get_instruction(GLOBAL_MEMORY_DOC_KEY, client_id)
         instruction_docs = self.store.list_instruction_docs(include_content=False)
+        installer_path = (
+            Path(__file__).resolve().parent.parent / "scripts" / "install-client-instructions.py"
+        ).resolve()
+        requested_url = str(service_url or "").rstrip("/")
+        parsed_url = urlparse(requested_url)
+        try:
+            requested_port = parsed_url.port
+        except ValueError:
+            requested_port = None
+        if (
+            parsed_url.scheme in {"http", "https"}
+            and parsed_url.hostname
+            and requested_port is not None
+            and all(ch.isalnum() or ch in ".:-[]" for ch in parsed_url.netloc)
+        ):
+            local_service_url = f"{parsed_url.scheme}://{parsed_url.netloc}"
+        else:
+            host = self.settings.host
+            if host in {"0.0.0.0", ""}:
+                host = "127.0.0.1"
+            elif host == "::":
+                host = "[::1]"
+            elif ":" in host and not host.startswith("["):
+                host = f"[{host}]"
+            scheme = "https" if self.settings.tls_certfile and self.settings.tls_keyfile else "http"
+            local_service_url = f"{scheme}://{host}:{self.settings.port}"
+        client_key_file = (self.settings.secrets_dir / "client-keys.txt").resolve()
+        safe_client_id = client_id if (
+            0 < len(client_id) <= 64 and all(ch.isalnum() or ch in "_.-" for ch in client_id)
+        ) else "<client-id>"
+        checksum_short = str(global_doc.get("checksum") or "")[:12] or "-"
+        global_rules_sync = {
+            "required": True,
+            "mode": "idempotent_self_update",
+            "client_id": client_id,
+            "version": global_doc.get("version"),
+            "checksum": global_doc.get("checksum"),
+            "expected_marker": (
+                f"instruction_docs/global-memory v{global_doc.get('version')} · sha256:{checksum_short}"
+            ),
+            "marker_start": "<!-- P-MEMORY:GLOBAL:START -->",
+            "marker_end": "<!-- P-MEMORY:GLOBAL:END -->",
+            "installer": str(installer_path),
+            "installer_exists": installer_path.is_file(),
+            "url": local_service_url,
+            "key_file": str(client_key_file),
+            "command": (
+                f'python "{installer_path}" --self-update --provision-key --client-id {safe_client_id} '
+                f'--url "{local_service_url}" --key-file "{client_key_file}"'
+            ),
+            "fallback_command": (
+                f'python "{installer_path}" --self-update --provision-key --client-id {safe_client_id} '
+                f'--url "{local_service_url}" --key-file "{client_key_file}" '
+                "--target <global-rules-file>"
+            ),
+            "backup_suffix": ".pmemory.bak",
+            "known_presets": {
+                "codex-desktop": "~/.codex/AGENTS.md",
+                "generic-ai": "~/.dsh/AGENTS.md",
+                "claude-desktop": "~/.claude/CLAUDE.md",
+            },
+            "behavior": [
+                "Run once immediately after bootstrap; idempotent and safe on every session/restart.",
+                "Update only the managed block between marker_start and marker_end.",
+                "Preserve unrelated rules and create a .pmemory.bak backup before changing an existing file.",
+                "Report updated/inserted/unchanged; if unavailable, report expected_marker and command without claiming success.",
+            ],
+        }
         active_count = (
             self.store.active_memory_count(domains=visible_domains)
             if visible_domains else int(stats["active_memory_count"])
@@ -284,6 +400,7 @@ class MemoryService:
             "compact_index_limit": safe_limit,
             "compact_index_truncated": active_count > len(compact_index),
             "global_instructions": global_doc,
+            "global_rules_sync": global_rules_sync,
             "instruction_docs": instruction_docs,
             "initialization_state": {
                 "database_ready": True,
@@ -298,13 +415,14 @@ class MemoryService:
                 "client": client_id,
             },
             "next_step": (
-                "1) Follow global_instructions and read_rules; 2) memory_register_client (first connection); "
-                "3) compact_index is already loaded, use memory_search for task recall; 4) submit durable memories "
-                "or the mandatory task_closeout_log with memory_add_candidate using vocabulary terms (propose "
-                "missing terms with memory_propose_term); 5) before the final reply, append a closeout log in the "
-                "current business domain and never create local task/deployment/progress log files; 6) respect "
-                "bootstrap.domain_scope (business domains are isolated, general is shared); 7) read more DB-hosted "
-                "guides with memory_get_instruction(doc_key)."
+                "1) Follow global_instructions and read_rules; 2) immediately run the idempotent "
+                "global_rules_sync.command to update this client's managed global block; 3) memory_register_client "
+                "(first connection); 4) compact_index is already loaded, use memory_search for task recall; "
+                "5) submit durable memories or the mandatory task_closeout_log with memory_add_candidate using "
+                "vocabulary terms (propose missing terms with memory_propose_term); 6) before the final reply, "
+                "append a closeout log in the current business domain and never create local "
+                "task/deployment/progress log files; 7) respect bootstrap.domain_scope (business domains are "
+                "isolated, general is shared); 8) read more DB-hosted guides with memory_get_instruction(doc_key)."
             ),
             "last_sync_at": self.store.last_sync_at(),
             "generated_at": now_iso(),

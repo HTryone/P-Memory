@@ -2,7 +2,7 @@
 
 本机独立运行、可审计、跨 AI 客户端共享的个人长期记忆服务。SQLite + FTS5 中文/英文检索，FastAPI REST 与 MCP（HTTP + stdio），不依赖 Docker、WSL 或本地大模型。
 
-- 当前版本：`0.2.1`（协议 `1.1`，schema `2`）
+- 当前版本：`0.2.2`（协议 `1.1`，schema `2`）
 - 服务地址：`http://127.0.0.1:8787/`（默认仅本机监听）
 - 健康检查：`GET /healthz`（无需 Key，不返回记忆数据）
 - 生产目录：`D:\P-Memory`；本仓库为开发与测试目录 `D:\perca\pmemory`
@@ -14,7 +14,7 @@
 
 - 运行规范（全局记忆规则、客户端接入、词表、迁移、纠错）存放在 SQLite 的 `instruction_docs` 表，版本可追溯，由 `memory_bootstrap` 自动下发。
 - `memory_bootstrap` / `GET /api/bootstrap` 默认返回 `compact_index`（ACTIVE 记忆精简索引，默认 100 条）、`global_instructions`、`permissions`、`vocabulary`、`instruction_docs`、`onboarding`、`tools`、`read_rules`。
-- 客户端全局规则文件的托管块由 `scripts/install-client-instructions.py` 从记忆库拉取并写入实际全局内容（`global-memory` 正文），开局加载就能看到全局规则，不会盲目开局；同时要求每个新会话先调用 `memory_bootstrap` 获取 `compact_index`、词表、权限和最新规则。
+- 客户端全局规则文件的托管块由 `scripts/install-client-instructions.py` 从记忆库拉取并写入实际全局内容（`global-memory` 正文），开局加载就能看到全局规则，不会盲目开局；说一次“接入 P-Memory”后即成为永久默认，每个新会话自动 `memory_bootstrap`、自更新、检索和收尾，无需再次提醒。
 - 任务完成、部署、批次/里程碑或最终回复前，AI 必须用 `task_closeout_log` 追加收尾日志；这是系统运行规范，不是用户偏好。多个条目写入同一条域内日志并保留版本，不产生同 key 冲突，也不再写本地任务/部署/进度日志文件或重复 Markdown。
 - 仓库只保留开发、部署、备份与审计文档；客户端规范不再写成长 Markdown 重复维护。
 
@@ -28,18 +28,19 @@ Invoke-RestMethod http://127.0.0.1:8787/healthz
 .\scripts\stop-server.ps1
 ```
 
-启动脚本后台运行 `python -m pmemory.server`，服务进程/错误日志在 `logs/`，PID 在 `run/server.pid`；这些是运行基础设施，不是 AI 的任务日志。访问 `http://127.0.0.1:8787/` 输入管理员 Key 使用管理台。
+启动脚本后台运行 `python -m pmemory.server`，成功后还会自动执行 `--sync-known --provision-key` 刷新本机已知客户端；缺少或失效的共享 AI Key 会在本机内部自动签发/替换且绝不打印。服务进程/错误/自动同步日志在 `logs/`，PID 在 `run/server.pid`；这些是运行基础设施，不是 AI 的任务日志。访问 `http://127.0.0.1:8787/` 输入管理员 Key 使用管理台。
 
 ## 密钥与权限
 
 ```powershell
-python -m pmemory.cli key issue --label claude-desktop --client-id claude-desktop --scopes read write_candidate
+# 通常由安装器自动创建；手动签发共享 AI Key 时使用：
+python -m pmemory.cli key issue --label shared-ai --client-id shared-ai --scopes read write_candidate
 python -m pmemory.cli key list
 python -m pmemory.cli key revoke --key-id key_xxxxxxxxxxxxxxxx
 python -m pmemory.cli key rotate --key-id key_xxxxxxxxxxxxxxxx
 ```
 
-权限：`read`；`write_candidate`（隐含 `read + propose_term`）；`propose_term`；`manage_memory`；`manage_vocabulary`（自动生效词条/建业务域/审核）；`admin`（全部 + Key、指令文档、备份、索引）。普通 AI 用最小权限，不要发 `admin`。
+权限：`read`；`write_candidate`（隐含 `read + propose_term`）；`propose_term`；`manage_memory`；`manage_vocabulary`（自动生效词条/建业务域/审核）；`admin`（全部 + Key、指令文档、备份、索引）。同机 AI 客户端共用唯一的 `shared-ai` 最小权限 Key，各自通过 `client_id` 保留审计身份；`admin` 与权限不同的只读设备 Key 单独保留。普通 AI 不要使用 `admin` Key。
 
 ## MCP 接入
 
@@ -54,8 +55,8 @@ stdio 桥接（推荐）：
       "cwd": "D:\\P-Memory",
       "env": {
         "PMEMORY_URL": "http://127.0.0.1:8787",
-        "PMEMORY_API_KEY": "<client-keys.txt 中该客户端的 Key>",
-        "PMEMORY_CLIENT_ID": "<client-id>",
+        "PMEMORY_API_KEY": "<client-keys.txt 中 shared-ai 的 Key>",
+        "PMEMORY_CLIENT_ID": "<审计身份，如 codex-desktop 或 generic-ai>",
         "PMEMORY_DOMAIN": "<业务域，如 relay；不填则可读全库>",
         "PYTHONPATH": "D:\\P-Memory"
       }
@@ -73,14 +74,14 @@ HTTP：`POST http://127.0.0.1:8787/mcp`；REST：`/api/...`，请求头 `X-API-K
 - 未绑定作用域的客户端保持原行为（全库可见，默认写 `general`），用于跨业务查询和管理；
 - 新业务：用 `memory_propose_term` 提议新 domain 和缺失词条（管理台也可建），批准后自动出现在所有客户端 `bootstrap.vocabulary.domains`，无需改代码；再给新工作区配上 `PMEMORY_DOMAIN=<新域>` 即可。
 
-安装客户端全局默认加载：
+客户端零人工接入（用户只需第一次说“接入 P-Memory”）：
 
 ```powershell
-python scripts\install-client-instructions.py --client codex --dry-run
-python scripts\install-client-instructions.py --client codex
+python scripts\install-client-instructions.py --self-update --client-id codex-desktop
+python scripts\install-client-instructions.py --sync-known --provision-key
 ```
 
-脚本校验 `/healthz` 与带 Key 的 `/api/bootstrap`，把记忆库下发的 `global_instructions` 正文（含版本与来源注释）写入 `<!-- P-MEMORY:GLOBAL:START -->` 托管块，更新到 `~/.codex/AGENTS.md`（Claude 为 `~/.claude/CLAUDE.md`，其他客户端用 `--target`），并保留 `.pmemory.bak`。MCP `initialize.instructions` 也携带同一份全局规则。
+脚本校验 `/healthz` 与带 Key 的 `/api/bootstrap`，把记忆库下发的 `global_instructions` 正文（含版本、SHA-256 与来源注释）写入独占行的 `P-MEMORY:GLOBAL` 托管块，自动定位 `~/.codex/AGENTS.md`、`~/.dsh/AGENTS.md`、`~/.claude/CLAUDE.md`；未知客户端用 `--target`。它只替换托管块、保留其他内容与 `.pmemory.bak`，幂等可重复运行。MCP `initialize.instructions` 也动态读取 DB 中的全局与接入规范。
 
 ## 数据库托管指令文档
 
@@ -113,7 +114,7 @@ python scripts\verify-e2e.py
 python scripts\verify-client.py --client generic-ai
 ```
 
-- `run-tests.py`：隔离临时数据库运行 11 组自动化测试（含收尾日志原生追加、DB 指令文档默认加载/版本历史、词表全生命周期、业务域作用域隔离与新业务域提议、权限矩阵、迁移兼容）。
+- `run-tests.py`：隔离临时数据库运行 13 组自动化测试（含收尾日志原生追加、全局规则自更新/Key 无泄露轮换、启动脚本真实自动签发同步、DB 指令文档默认加载/版本历史、词表全生命周期、业务域作用域隔离与新业务域提议、权限矩阵、迁移兼容）。
 - `verify-e2e.py`：随机端口真实服务进程，覆盖健康检查、bootstrap 默认加载、指令文档更新与重启持久化、词表、检索、版本、冲突、加密备份恢复、MCP stdio 双客户端、权限与 Key 撤销。
 - `verify-client.py`：只读接入验收，不写任何记忆。
 

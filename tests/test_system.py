@@ -1,7 +1,12 @@
 from __future__ import annotations
 
+import contextlib
+import importlib.util
+import io
 import json
 import os
+import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -15,8 +20,9 @@ import uvicorn
 
 from pmemory.app import create_app
 from pmemory.config import Settings
-from pmemory.errors import AppError, NotFoundError, ValidationError
+from pmemory.errors import AppError, NotFoundError, UnauthorizedError, ValidationError
 from pmemory.service import MemoryService
+from pmemory import __version__
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -115,9 +121,18 @@ def test_http_auth_search_backup_restore() -> None:
         assert "memory_bootstrap" in bootstrap["global_instructions"]["text"]
         assert "任务收尾与日志（强制）" in bootstrap["global_instructions"]["text"]
         assert bootstrap["onboarding"]["first_connect_checklist"]
-        assert bootstrap["onboarding"]["version"] == "1.2"
+        assert bootstrap["onboarding"]["version"] == "1.3"
         assert bootstrap["onboarding"]["workflows"]["closeout_log"]
+        assert bootstrap["onboarding"]["workflows"]["sync_global_rules"]
         assert any(rule.startswith("CLOSEOUT LOG") for rule in bootstrap["read_rules"])
+        assert any(rule.startswith("GLOBAL RULE SELF-UPDATE") for rule in bootstrap["read_rules"])
+        assert "全局规则自动更新" in bootstrap["global_instructions"]["text"]
+        assert bootstrap["global_rules_sync"]["required"] is True
+        assert bootstrap["global_rules_sync"]["version"] == bootstrap["global_instructions"]["version"]
+        assert "--self-update" in bootstrap["global_rules_sync"]["command"]
+        assert "--provision-key" in bootstrap["global_rules_sync"]["command"]
+        assert f'--url "{base}"' in bootstrap["global_rules_sync"]["command"]
+        assert "--key-file" in bootstrap["global_rules_sync"]["command"]
         assert bootstrap["vocabulary"]["default_domain"] == "general"
         assert {
             ("entity", "task"), ("key", "task_closeout_log"), ("tag", "日志")
@@ -346,6 +361,25 @@ def test_closeout_log_appends_without_conflicts() -> None:
         for term in store.list_vocabulary(status="ACTIVE", domain="newlogdomain")["terms"]
     }
     assert {("entity", "task"), ("key", "task_closeout_log"), ("tag", "日志")} <= new_terms
+    general_terms = {
+        (term["dimension"], term["canonical_name"]): term
+        for term in store.list_vocabulary(status="ACTIVE", domain="general")["terms"]
+    }
+    core_log_key = general_terms[("key", "task_closeout_log")]
+    _expect_code(
+        "VALIDATION_ERROR",
+        lambda: store.deprecate_term(
+            core_log_key["term_id"], reason="must remain core",
+            actor_id="test-actor", client_id="test-client",
+        ),
+    )
+    _expect_code(
+        "VALIDATION_ERROR",
+        lambda: store.update_term(
+            core_log_key["term_id"], changes={"canonical_name": "renamed_log"},
+            reason="must remain core", actor_id="test-actor", client_id="test-client",
+        ),
+    )
 
 
 def test_merge_delete_batch_and_reindex() -> None:
@@ -532,7 +566,10 @@ def test_mcp_stdio_two_clients_and_permissions() -> None:
         assert len(bootstrap_payload["tools"]) == 19
         assert bootstrap_payload["onboarding"]["workflows"]["write_memory"]
         assert bootstrap_payload["onboarding"]["workflows"]["closeout_log"]
+        assert bootstrap_payload["onboarding"]["workflows"]["sync_global_rules"]
         assert any(rule.startswith("CLOSEOUT LOG") for rule in bootstrap_payload["read_rules"])
+        assert any(rule.startswith("GLOBAL RULE SELF-UPDATE") for rule in bootstrap_payload["read_rules"])
+        assert bootstrap_payload["global_rules_sync"]["required"] is True
         assert bootstrap_payload["vocabulary"]["default_domain"] == "general"
         assert isinstance(bootstrap_payload["compact_index"], list)
         assert bootstrap_payload["global_instructions"]["text"].count("ai-client-a") >= 1
@@ -1196,6 +1233,7 @@ def test_db_instructions_and_default_loading() -> None:
             assert onboarding["doc_key"] == "client-onboarding" and onboarding["version"] == 1
             assert "memory_bootstrap" in onboarding["text"]
             assert "task_closeout_log" in onboarding["text"]
+            assert "global_rules_sync" in onboarding["text"]
             first = client.get("/api/first-read?limit=5", headers=writer_headers).json()
             assert first["compact_index"][0]["key"] == "city"
             assert first["global_instructions"]["doc_key"] == "global-memory"
@@ -1254,3 +1292,310 @@ def test_db_instructions_and_default_loading() -> None:
     assert reopened.get_instruction("global-memory", "after-restart")["version"] == 2
     assert reopened.bootstrap("after-restart")["global_instructions"]["version"] == 2
     assert reopened.store.health()["stats"]["instruction_doc_count"] >= 3
+
+
+def test_zero_touch_installer_auto_sync_and_key_rotation() -> None:
+    temporary = Path(tempfile.mkdtemp(prefix="pmemory-zero-touch-"))
+    settings = Settings.from_env(ROOT).with_overrides(
+        root=temporary,
+        data_dir=temporary / "data",
+        backup_dir=temporary / "backups",
+        secrets_dir=temporary / ".secrets",
+        logs_dir=temporary / "logs",
+        run_dir=temporary / "run",
+        host="127.0.0.1",
+    )
+    service = MemoryService(settings)
+    app = create_app(settings)
+    server, thread, base = launch_server(app)
+
+    tracked_env = {
+        "CODEX_HOME": str(temporary / "clients" / "codex"),
+        "DSH_HOME": str(temporary / "clients" / "dsh"),
+        "CLAUDE_CONFIG_DIR": str(temporary / "clients" / "claude"),
+        "PMEMORY_PORT": base.rsplit(":", 1)[1],
+        "PMEMORY_DATA_DIR": str(settings.data_dir),
+        "PMEMORY_BACKUP_DIR": str(settings.backup_dir),
+        "PMEMORY_SECRETS_DIR": str(settings.secrets_dir),
+        "PMEMORY_LOGS_DIR": str(settings.logs_dir),
+        "PMEMORY_RUN_DIR": str(settings.run_dir),
+        "NO_PROXY": "127.0.0.1,localhost",
+    }
+    original_env = {name: os.environ.get(name) for name in tracked_env}
+    os.environ.update(tracked_env)
+    codex_target = Path(tracked_env["CODEX_HOME"]) / "AGENTS.md"
+    dsh_target = Path(tracked_env["DSH_HOME"]) / "AGENTS.md"
+    codex_target.parent.mkdir(parents=True, exist_ok=True)
+    dsh_target.parent.mkdir(parents=True, exist_ok=True)
+    codex_config = codex_target.parent / "config.toml"
+    admin_key, _ = service.keys.issue("admin", ["admin"], "admin")
+    android_key, _ = service.keys.issue(
+        "android-readonly", ["read"], "android-readonly"
+    )
+    codex_legacy_key, _ = service.keys.issue(
+        "codex-desktop", ["read", "write_candidate"], "codex-desktop"
+    )
+    dsh_legacy_key, _ = service.keys.issue("generic-ai", ["admin"], "generic-ai")
+    second_legacy_key, _ = service.keys.issue(
+        "second-ai", ["read", "write_candidate"], "second-ai"
+    )
+    codex_config.write_text(
+        f'[mcp_servers.pmemory.env]\nPMEMORY_API_KEY = "{codex_legacy_key}"\n',
+        encoding="utf-8",
+    )
+    dsh_credentials = dsh_target.parent / ".credentials.yaml"
+    dsh_credentials.write_text(
+        f'PMEMORY_API_KEY: "{dsh_legacy_key}"\nOTHER_API_KEY: "test-placeholder"\n',
+        encoding="utf-8",
+    )
+    codex_target.write_bytes(
+        b"\xef\xbb\xbf" + "CUSTOM CODEX HEADER\n\nCUSTOM CODEX FOOTER\n".encode("utf-8")
+    )
+    key_file = settings.secrets_dir / "client-keys.txt"
+    key_file.parent.mkdir(parents=True, exist_ok=True)
+    key_file.write_text(
+        f"admin={admin_key}\n"
+        f"codex-desktop={codex_legacy_key}\n"
+        f"second-ai={second_legacy_key}\n"
+        f"android-readonly={android_key}\n"
+        f"generic-ai={dsh_legacy_key}\n",
+        encoding="utf-8",
+    )
+
+    script_path = ROOT / "scripts" / "install-client-instructions.py"
+    spec = importlib.util.spec_from_file_location("pmemory_install_client_instructions", script_path)
+    assert spec is not None and spec.loader is not None
+    installer = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(installer)
+    original_root = installer.ROOT
+    installer.ROOT = temporary
+    try:
+        first_output = io.StringIO()
+        with contextlib.redirect_stdout(first_output):
+            code, first_results = installer.sync_known(
+                url=base, key_file=key_file, dry_run=False, provision_key=True,
+            )
+        rendered_first = first_output.getvalue()
+        assert code == 0 and len(first_results) == 2
+        assert all(item["status"] == "ok" for item in first_results)
+        assert "pm_" not in rendered_first
+        codex_text = codex_target.read_text(encoding="utf-8")
+        dsh_text = dsh_target.read_text(encoding="utf-8")
+        assert "CUSTOM CODEX HEADER" in codex_text and "CUSTOM CODEX FOOTER" in codex_text
+        assert codex_target.read_bytes().startswith(b"\xef\xbb\xbf")
+        assert codex_target.read_bytes().count(b"\xef\xbb\xbf") == 1
+        assert sum(line.strip() == "<!-- P-MEMORY:GLOBAL:START -->" for line in codex_text.splitlines()) == 1
+        assert sum(line.strip() == "<!-- P-MEMORY:GLOBAL:END -->" for line in codex_text.splitlines()) == 1
+        assert sum(line.strip() == "<!-- P-MEMORY:GLOBAL:START -->" for line in dsh_text.splitlines()) == 1
+        assert sum(line.strip() == "<!-- P-MEMORY:GLOBAL:END -->" for line in dsh_text.splitlines()) == 1
+        assert codex_target.with_name("AGENTS.md.pmemory.bak").is_file()
+        first_key_lines = key_file.read_text(encoding="utf-8").splitlines()
+        assert len(first_key_lines) == 3
+        assert sum(line.startswith("shared-ai=") for line in first_key_lines) == 1
+        assert any(line.startswith("admin=") for line in first_key_lines)
+        assert any(line.startswith("android-readonly=") for line in first_key_lines)
+        for legacy_key in (codex_legacy_key, dsh_legacy_key, second_legacy_key):
+            try:
+                service.keys.authenticate(legacy_key)
+                raise AssertionError("legacy distributed AI key was not revoked")
+            except UnauthorizedError:
+                pass
+        assert service.keys.authenticate(admin_key).has("admin")
+        assert service.keys.authenticate(android_key).scopes == ("read",)
+
+        old_codex_key = installer.load_key(key_file, "codex-desktop")
+        assert old_codex_key.startswith("pm_")
+        assert old_codex_key in codex_config.read_text(encoding="utf-8")
+        assert old_codex_key in dsh_credentials.read_text(encoding="utf-8")
+        keys_before_refusal = key_file.read_bytes()
+        try:
+            installer.provision_local_key(
+                "codex-desktop", key_file, "http://127.0.0.1:1"
+            )
+            raise AssertionError("non-local URL unexpectedly provisioned a key")
+        except RuntimeError as exc:
+            assert "refusing to provision a local key" in str(exc)
+        assert key_file.read_bytes() == keys_before_refusal
+        with key_file.open("a", encoding="utf-8") as handle:
+            handle.write("shared-ai=pm_invalid-for-rotation-test\n")
+            handle.write("codex-desktop=pm_invalid-legacy-rotation-test\n")
+        assert installer.load_key(key_file, "codex-desktop") == "pm_invalid-for-rotation-test"
+
+        global_template = service.get_instruction("global-memory", "any")["template"]
+        marker = "ZERO-TOUCH-AUTO-UPDATE"
+        service.store.update_instruction_doc(
+            "global-memory",
+            content=global_template + f"\n<!-- {marker} -->\n",
+            reason="zero-touch installer rotation test",
+            actor_id="test-admin",
+            client_id="test-admin",
+        )
+        second_output = io.StringIO()
+        with contextlib.redirect_stdout(second_output):
+            code, second_results = installer.sync_known(
+                url=base, key_file=key_file, dry_run=False, provision_key=True,
+            )
+        rendered_second = second_output.getvalue()
+        assert code == 0 and len(second_results) == 2
+        assert all(item["status"] == "ok" for item in second_results)
+        assert "replaced invalid key with shared read+write_candidate key for codex-desktop" in rendered_second
+        assert "pm_" not in rendered_second
+        new_codex_key = installer.load_key(key_file, "codex-desktop")
+        assert new_codex_key.startswith("pm_") and new_codex_key != old_codex_key
+        try:
+            service.keys.authenticate(old_codex_key)
+            raise AssertionError("replaced client key was not revoked")
+        except UnauthorizedError:
+            pass
+        assert sum(
+            line.startswith("shared-ai=")
+            for line in key_file.read_text(encoding="utf-8").splitlines()
+        ) == 1
+        assert "codex-desktop=" not in key_file.read_text(encoding="utf-8")
+        assert new_codex_key in codex_config.read_text(encoding="utf-8")
+        assert new_codex_key in dsh_credentials.read_text(encoding="utf-8")
+        assert service.keys.authenticate(admin_key).has("admin")
+        assert service.keys.authenticate(android_key).scopes == ("read",)
+        assert marker in codex_target.read_text(encoding="utf-8")
+        assert marker in dsh_target.read_text(encoding="utf-8")
+        summary_after_sync, bootstrap_after_sync = installer.fetch_bootstrap(
+            base, new_codex_key, "codex-desktop"
+        )
+        expected_block = installer.managed_block(
+            bootstrap_after_sync["global_instructions"], "codex-desktop"
+        )
+        direct_probe = installer.install(
+            codex_target, expected_block, dry_run=True,
+        )
+        assert "unchanged" in direct_probe, direct_probe
+
+        subprocess_env = os.environ.copy()
+        subprocess_env["PMEMORY_URL"] = base
+        subprocess_env.pop("PMEMORY_API_KEY", None)
+        self_update = subprocess.run(
+            [
+                sys.executable, str(script_path), "--self-update",
+                "--client-id", "codex-desktop", "--key-file", str(key_file),
+            ],
+            cwd=str(ROOT), env=subprocess_env, capture_output=True, text=True, encoding="utf-8",
+        )
+        assert self_update.returncode == 0, self_update.stderr
+        assert "unchanged" in self_update.stdout, {
+            "updated": "updated:" in self_update.stdout,
+            "inserted": "inserted:" in self_update.stdout,
+            "has_secret_material": "pm_" in self_update.stdout or "pm_" in self_update.stderr,
+            "stdout_length": len(self_update.stdout),
+        }
+        assert "pm_" not in self_update.stdout and "pm_" not in self_update.stderr
+        final_text = codex_target.read_text(encoding="utf-8")
+        assert "CUSTOM CODEX HEADER" in final_text
+        assert sum(line.strip() == "<!-- P-MEMORY:GLOBAL:START -->" for line in final_text.splitlines()) == 1
+        assert sum(line.strip() == "<!-- P-MEMORY:GLOBAL:END -->" for line in final_text.splitlines()) == 1
+        assert marker in final_text
+        assert codex_target.read_bytes().count(b"\xef\xbb\xbf") == 1
+
+        broken_target = temporary / "clients" / "broken" / "AGENTS.md"
+        broken_target.parent.mkdir(parents=True, exist_ok=True)
+        broken_bytes = b"BROKEN HEADER\n<!-- P-MEMORY:GLOBAL:START -->\n"
+        broken_target.write_bytes(broken_bytes)
+        try:
+            installer.install(broken_target, "<!-- P-MEMORY:GLOBAL:END -->", dry_run=True)
+            raise AssertionError("malformed managed block was not rejected")
+        except RuntimeError as exc:
+            assert "invalid P-MEMORY managed block markers" in str(exc)
+        assert broken_target.read_bytes() == broken_bytes
+    finally:
+        installer.ROOT = original_root
+        server.should_exit = True
+        thread.join(timeout=5)
+        for name, value in original_env.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
+
+def test_start_server_script_auto_provisions_and_syncs_known_clients() -> None:
+    if os.name != "nt":
+        return
+    temporary = Path(tempfile.mkdtemp(prefix="pmemory-start-script-"))
+    scripts = temporary / "scripts"
+    scripts.mkdir()
+    for name in ("start-server.ps1", "stop-server.ps1", "install-client-instructions.py"):
+        shutil.copy2(ROOT / "scripts" / name, scripts / name)
+    codex_home = temporary / "clients" / "codex"
+    dsh_home = temporary / "clients" / "dsh"
+    codex_home.mkdir(parents=True)
+    dsh_home.mkdir(parents=True)
+    (codex_home / "config.toml").write_text(
+        '[mcp_servers.pmemory.env]\nPMEMORY_API_KEY = "pm_old-codex-start-test"\n',
+        encoding="utf-8",
+    )
+    (dsh_home / ".credentials.yaml").write_text(
+        'PMEMORY_API_KEY: "pm_old-dsh-start-test"\nOTHER_API_KEY: "test-placeholder"\n',
+        encoding="utf-8",
+    )
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = int(sock.getsockname()[1])
+    environment = os.environ.copy()
+    environment.update({
+        "PYTHONPATH": str(ROOT),
+        "PMEMORY_PYTHON": sys.executable,
+        "PMEMORY_HOST": "127.0.0.1",
+        "PMEMORY_PORT": str(port),
+        "PMEMORY_DATA_DIR": str(temporary / "data"),
+        "PMEMORY_BACKUP_DIR": str(temporary / "backups"),
+        "PMEMORY_SECRETS_DIR": str(temporary / ".secrets"),
+        "PMEMORY_LOGS_DIR": str(temporary / "logs"),
+        "PMEMORY_RUN_DIR": str(temporary / "run"),
+        "CODEX_HOME": str(codex_home),
+        "DSH_HOME": str(dsh_home),
+        "CLAUDE_CONFIG_DIR": str(temporary / "clients" / "claude"),
+        "NO_PROXY": "127.0.0.1,localhost",
+    })
+    environment.pop("PMEMORY_SKIP_GLOBAL_SYNC", None)
+    start_stdout_path = temporary / "start.stdout.txt"
+    start_stderr_path = temporary / "start.stderr.txt"
+    try:
+        with start_stdout_path.open("w", encoding="utf-8") as stdout_file, \
+                start_stderr_path.open("w", encoding="utf-8") as stderr_file:
+            started = subprocess.run(
+                [
+                    "powershell.exe", "-NoProfile", "-WindowStyle", "Hidden",
+                    "-ExecutionPolicy", "Bypass", "-File", str(scripts / "start-server.ps1"),
+                ],
+                cwd=str(temporary), env=environment,
+                stdout=stdout_file, stderr=stderr_file,
+                timeout=60,
+            )
+        started_stdout = start_stdout_path.read_text(encoding="utf-8")
+        started_stderr = start_stderr_path.read_text(encoding="utf-8")
+        assert started.returncode == 0, started_stderr
+        assert "global_sync=ok" in started_stdout
+        assert "pm_" not in started_stdout and "pm_" not in started_stderr
+        health = httpx.get(f"http://127.0.0.1:{port}/healthz", timeout=10).json()
+        assert health["status"] == "ok" and health["version"] == __version__
+        key_file = temporary / ".secrets" / "client-keys.txt"
+        key_lines = key_file.read_text(encoding="utf-8").splitlines()
+        assert len(key_lines) == 1
+        assert key_lines[0].startswith("shared-ai=")
+        shared_key = key_lines[0].split("=", 1)[1]
+        assert shared_key in (codex_home / "config.toml").read_text(encoding="utf-8")
+        assert shared_key in (dsh_home / ".credentials.yaml").read_text(encoding="utf-8")
+        for target in (codex_home / "AGENTS.md", dsh_home / "AGENTS.md"):
+            content = target.read_text(encoding="utf-8-sig")
+            assert sum(line.strip() == "<!-- P-MEMORY:GLOBAL:START -->" for line in content.splitlines()) == 1
+            assert sum(line.strip() == "<!-- P-MEMORY:GLOBAL:END -->" for line in content.splitlines()) == 1
+            assert "永久默认" in content
+        sync_log = (temporary / "logs" / "client-instructions-sync.log").read_text(encoding="utf-8")
+        assert "PASS key:" in sync_log and "pm_" not in sync_log
+    finally:
+        subprocess.run(
+            [
+                "powershell.exe", "-NoProfile", "-WindowStyle", "Hidden",
+                "-ExecutionPolicy", "Bypass", "-File", str(scripts / "stop-server.ps1"),
+            ],
+            cwd=str(temporary), env=environment, capture_output=True, text=True,
+            encoding="utf-8", timeout=30,
+        )
