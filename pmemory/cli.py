@@ -45,6 +45,23 @@ def main() -> int:
     restore.add_argument("--file", required=True)
     restore.add_argument("--confirm-phrase", required=True)
 
+    instruction = subparsers.add_parser("instruction", help="Manage DB-hosted instruction documents")
+    instruction_sub = instruction.add_subparsers(dest="instruction_command", required=True)
+    instruction_sub.add_parser("list", help="List instruction document metadata")
+    show_doc = instruction_sub.add_parser("show", help="Show one instruction document")
+    show_doc.add_argument("doc_key")
+    set_doc = instruction_sub.add_parser("set", help="Create or update an instruction document")
+    set_doc.add_argument("doc_key")
+    set_source = set_doc.add_mutually_exclusive_group(required=True)
+    set_source.add_argument("--file", help="Read content from a UTF-8 text/markdown file")
+    set_source.add_argument("--content", help="Instruction content")
+    set_doc.add_argument("--title")
+    set_doc.add_argument("--format", choices=["markdown", "text"])
+    set_doc.add_argument("--reason", default="Updated via CLI")
+    history_doc = instruction_sub.add_parser("history", help="Show instruction document version history")
+    history_doc.add_argument("doc_key")
+    history_doc.add_argument("--include-content", action="store_true")
+
     doctor = subparsers.add_parser("doctor", help="Show service health")
     subparsers.add_parser("reindex", help="Rebuild the FTS5 keyword index")
 
@@ -87,6 +104,20 @@ def main() -> int:
             _print(service.verify_backup(args.file))
         else:
             _print(service.restore_backup(args.file, confirm_phrase=args.confirm_phrase))
+        return 0
+    if args.command == "instruction":
+        if args.instruction_command == "list":
+            _print(service.store.list_instruction_docs(include_content=False))
+        elif args.instruction_command == "show":
+            _print(service.get_instruction(args.doc_key, "cli"))
+        elif args.instruction_command == "set":
+            content = Path(args.file).read_text(encoding="utf-8") if args.file else args.content
+            _print(service.store.update_instruction_doc(
+                args.doc_key, title=args.title, content=content, format=args.format,
+                reason=args.reason, actor_id="cli", client_id="pmemory-cli",
+            ))
+        else:
+            _print(service.store.instruction_history(args.doc_key, include_content=args.include_content))
         return 0
     if args.command == "doctor":
         _print(service.store.health())

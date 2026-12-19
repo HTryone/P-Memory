@@ -23,9 +23,12 @@ Scope：
 
 | Scope | 能力 |
 | --- | --- |
-| `read` | health、protocol、bootstrap、first-read、search、list/get/detail/history/source、clients list、conflicts list、recent |
-| `write_candidate`（含 read） | 上述读取 + 创建来源、提交候选、创建冲突、注册客户端 |
-| `admin`（含 read/write_candidate） | 上述全部 + update、merge、archive、restore、delete、batch、conflict resolve、keys、audit、backup/restore、reindex |
+| `read` | health、protocol、bootstrap、first-read、search、list/get/detail/history/source、vocabulary、conflicts list、recent |
+| `write_candidate`（含 read + propose_term） | 上述读取 + 创建来源、提交候选、创建冲突、注册客户端、提议词条 |
+| `propose_term`（含 read） | 读取 + 提议词条/新业务域（无 manage_vocabulary 时为 PENDING） |
+| `manage_memory`（含 read） | 更新、重新归类、合并、归档、恢复、删除、批量修改、冲突裁决 |
+| `manage_vocabulary`（含 read + propose_term） | 词条提议直接生效、自动建业务域、通过/驳回/改名/合并/弃用词条 |
+| `admin`（全部） | 上述全部 + 密钥管理、审计、备份/恢复、重建索引、客户端列表 |
 
 成功响应为 JSON。错误响应格式：
 
@@ -43,12 +46,16 @@ Scope：
 
 | 方法 | 路径 | 权限 | 说明 |
 | --- | --- | --- | --- |
-| GET | `/healthz` | 无需 Key | 仅返回 `{"status":"ok","service":"P-Memory","version":"0.1.0"}`，不访问记忆数据 |
+| GET | `/healthz` | 无需 Key | 仅返回 `{"status":"ok","service":"P-Memory","version":"0.2.0"}`，不访问记忆数据 |
 | GET | `/` | 无需 Key | 返回管理台 HTML；实际操作需要输入管理员 Key |
 | GET | `/api/health` | read | 数据库状态、FTS5 integrity-check、记忆/来源/版本/客户端/冲突/审计计数 |
 | GET | `/api/protocol` | read | 系统/协议版本与工具列表 |
-| GET | `/api/bootstrap` | read | 系统版本、library_id、分类、类型、状态、14 个工具、读取规则、初始化状态、last_sync_at、next_step；同时 touch 客户端 |
-| GET | `/api/first-read?limit=100` | read | 返回 Compact Memory 索引（ACTIVE，按 importance/updated_at 排序，最多 500） |
+| GET | `/api/bootstrap?compact_limit=100` | read | 系统版本、library_id、分类、类型、状态、19 个工具、读取规则、权限、词表、`compact_index`（默认加载 100 条）、`global_instructions`、`instruction_docs`、初始化状态、last_sync_at、next_step；同时 touch 客户端 |
+| GET | `/api/first-read?limit=100` | read | 返回 Compact Memory 索引（ACTIVE，按 importance/updated_at 排序，最多 500）及 DB 托管的 `global_instructions` |
+| GET | `/api/instructions` | read | 列出 DB 托管的指令文档元数据（不含正文） |
+| GET | `/api/instructions/{doc_key}` | read | 读取指令文档（`text` 为按客户端渲染后的正文，`template` 为可编辑模板） |
+| PUT | `/api/instructions/{doc_key}` | admin | 新建/更新指令文档（body：`content`/`title`/`format`/`reason`；版本快照保留） |
+| GET | `/api/instructions/{doc_key}/history?include_content=false` | read | 指令文档版本历史 |
 | POST | `/api/clients/register` | read | 注册客户端；body：`client_id`、`client_version`、`capabilities` |
 | GET | `/api/clients` | admin | 列出客户端接入状态 |
 
@@ -57,16 +64,21 @@ Scope：
 ```json
 {
   "system": "P-Memory",
-  "system_version": "0.1.0",
-  "memory_protocol_version": "1.0",
-  "schema_version": "1",
+  "system_version": "0.2.0",
+  "memory_protocol_version": "1.1",
+  "schema_version": "2",
   "library_id": "library_personal_001",
   "memory_version": 0,
   "categories": ["USER_PROFILE", "PREFERENCES", "..."],
   "tools": [{"name": "memory_bootstrap", "permission": "READ", "description": "..."}],
   "read_rules": ["Every new session: call memory_bootstrap before answering.", "..."],
-  "initialization_state": {"database_ready": true, "compact_index_available": true, "fts5_keyword_search": true, "client": "codex-desktop"},
-  "next_step": "Call memory_get_recent or GET /api/first-read to load the compact index, then memory_search for task-specific recall.",
+  "compact_index": [{"memory_id": "mem_...", "domain": "general", "key": "city", "compact_text": "..."}],
+  "compact_index_count": 1,
+  "compact_index_limit": 100,
+  "global_instructions": {"doc_key": "global-memory", "version": 1, "text": "# P-Memory 全局长期记忆..."},
+  "instruction_docs": [{"doc_key": "global-memory", "version": 1}, {"doc_key": "client-onboarding", "version": 1}],
+  "initialization_state": {"database_ready": true, "compact_index_available": true, "compact_index_loaded": true, "global_instructions_loaded": true, "fts5_keyword_search": true, "client": "codex-desktop"},
+  "next_step": "Follow global_instructions; register client on first connection; compact_index is already loaded; use memory_search for task recall.",
   "last_sync_at": "2026-12-19T..."
 }
 ```
@@ -115,12 +127,13 @@ Scope：
 | 方法 | 路径 | 权限 | 说明 |
 | --- | --- | --- | --- |
 | POST | `/api/memories/candidates` | write_candidate | body：`entity`、`category`、`key`、`value`（必填）、`type`（默认 `INFERENCE`）、`detail`、`source_ids`、`tags`、`confidence`（默认 0.7）、`reason` |
-| PUT | `/api/memories/{memory_id}` | admin | body 可含 `value`、`detail`、`status`、`confidence`、`tags`、`reason`；保留旧版本，并发版本不匹配返回 409 |
-| POST | `/api/memories/{memory_id}/restore` | admin | body：`{"version": 1}`；将历史快照写回并生成新版本 |
-| POST | `/api/memories/merge` | admin | body：`{"primary_id":"...", "duplicate_id":"...", "reason":"..."}`；合并来源/标签/置信度，保存重复快照到 `detail.duplicate_snapshot`，归档 duplicate，保留双方历史 |
-| POST | `/api/memories/{memory_id}/archive` | admin | body：`{"status":"ARCHIVED" 或 "EXPIRED", "reason":"..."}`；不删除历史 |
-| DELETE | `/api/memories/{memory_id}?hard=false&purge_sources=false&reason=...` | admin | 默认逻辑删除（`DELETED`，保留版本/来源）；`hard=true` 彻底删除记忆、版本与关联冲突；`purge_sources=true` 仅清理不再被任何记忆/版本/冲突引用的来源 |
-| POST | `/api/memories/batch` | admin | body：`memory_ids`（1-200 个）、`patch`（可含 `value`/`detail`/`status`/`confidence`/`tags`）、`reason`；返回 `updated_count`、`error_count`、`updated`、`errors`（逐项独立执行） |
+| PUT | `/api/memories/{memory_id}` | manage_memory | body 可含 `value`、`detail`、`status`、`confidence`、`tags`、`reason`；保留旧版本，并发版本不匹配返回 409 |
+| POST | `/api/memories/{memory_id}/restore` | manage_memory | body：`{"version": 1}`；将历史快照写回并生成新版本 |
+| POST | `/api/memories/{memory_id}/reclassify` | manage_memory | body 可含 `entity`、`category`、`key`、`domain`、`type`、`reason`；按词表校验并生成 `RECLASSIFY` 新版本 |
+| POST | `/api/memories/merge` | manage_memory | body：`{"primary_id":"...", "duplicate_id":"...", "reason":"..."}`；合并来源/标签/置信度，保存重复快照到 `detail.duplicate_snapshot`，归档 duplicate，保留双方历史 |
+| POST | `/api/memories/{memory_id}/archive` | manage_memory | body：`{"status":"ARCHIVED" 或 "EXPIRED", "reason":"..."}`；不删除历史 |
+| DELETE | `/api/memories/{memory_id}?hard=false&purge_sources=false&reason=...` | manage_memory | 默认逻辑删除（`DELETED`，保留版本/来源）；`hard=true` 彻底删除记忆、版本与关联冲突；`purge_sources=true` 仅清理不再被任何记忆/版本/冲突引用的来源 |
+| POST | `/api/memories/batch` | manage_memory | body：`memory_ids`（1-200 个）、`patch`（可含 `value`/`detail`/`status`/`confidence`/`tags`）、`reason`；返回 `updated_count`、`error_count`、`updated`、`errors`（逐项独立执行） |
 
 `POST /api/memories/candidates` 的三种返回形态：
 
@@ -136,7 +149,7 @@ Scope：
 | --- | --- | --- | --- |
 | POST | `/api/conflicts` | write_candidate | body：`memory_id`、`proposed_value`、`reason`、`proposed_detail`、`proposed_sources`；创建 `OPEN` 冲突并写入审计 |
 | GET | `/api/conflicts?status=OPEN` | read | 按状态列出冲突（默认 OPEN） |
-| POST | `/api/conflicts/{conflict_id}/resolve` | admin | body：`{"resolution":"accept" 或 "reject"}`；`accept` 应用提议值/详情/来源并生成 `CONFLICT_ACCEPT` 版本，返回冲突对象及 `applied_memory`；`reject` 仅标记 `REJECTED` |
+| POST | `/api/conflicts/{conflict_id}/resolve` | manage_memory | body：`{"resolution":"accept" 或 "reject"}`；`accept` 应用提议值/详情/来源并生成 `CONFLICT_ACCEPT` 版本，返回冲突对象及 `applied_memory`；`reject` 仅标记 `REJECTED` |
 
 ### 2.6 管理：审计、密钥、备份、索引
 
@@ -167,15 +180,20 @@ Scope：
 | `memory_get_detail` | read | 参数 `memory_id`；含完整 detail |
 | `memory_get_source` | read | 参数 `source_id`；完整来源证据 |
 | `memory_add_candidate` | write_candidate | 参数 `entity`、`category`、`key`、`value`（必填）、`type`、`detail`、`source_ids`、`tags`、`confidence`、`reason` |
-| `memory_update` | admin | 参数 `memory_id`、`reason`（必填）及可选 `value`/`detail`/`status`/`confidence`/`tags` |
-| `memory_merge` | admin | 参数 `primary_id`、`duplicate_id`、`reason` |
-| `memory_archive` | admin | 参数 `memory_id`、`status`（默认 ARCHIVED）、`reason` |
-| `memory_restore` | admin | 参数 `memory_id`、`version` |
+| `memory_update` | manage_memory | 参数 `memory_id`、`reason`（必填）及可选 `value`/`detail`/`status`/`confidence`/`tags` |
+| `memory_reclassify` | manage_memory | 参数 `memory_id`、`reason`（必填）及可选 `entity`/`category`/`key`/`domain`/`type` |
+| `memory_merge` | manage_memory | 参数 `primary_id`、`duplicate_id`、`reason` |
+| `memory_archive` | manage_memory | 参数 `memory_id`、`status`（默认 ARCHIVED）、`reason` |
+| `memory_restore` | manage_memory | 参数 `memory_id`、`version` |
+| `memory_propose_term` | propose_term | 参数 `domain`、`dimension`（entity/key/tag）、`category`（key 必填）、`canonical_name`、`definition`、`aliases`、`value_format`、`enum_values`、`examples`、`reason`、`domain_name`、`domain_description`；manager 直接 ACTIVE 并自动建域 |
+| `memory_list_vocabulary` | read | 参数 `domain`、`dimension`、`category`、`status`（默认 ACTIVE，可为 PENDING/REJECTED/DEPRECATED/ALL） |
+| `memory_review_term` | manage_vocabulary | 参数 `term_id`、`action`（approve/reject/update/deprecate/merge）、`reason` 及对应修改字段 |
 | `memory_history` | read | 参数 `memory_id` |
-| `memory_get_recent` | read | 参数 `limit`（默认 20，最大 200）、`category`、`tag`；用于读取 Compact Memory 列表 |
+| `memory_get_recent` | read | 参数 `limit`（默认 100，最大 200）、`category`、`tag`；用于读取更多 Compact Memory 列表 |
+| `memory_get_instruction` | read | 参数 `doc_key`；读取 DB 托管的指令文档（`global-memory` 已随 bootstrap 默认下发；其余见 `instruction_docs`） |
 | `memory_health` | read | 同 `/api/health` |
 
-说明：删除、批量修改、冲突裁决、密钥/备份管理属于管理员高风险操作，仅通过 REST/管理台/CLI 暴露，不在 14 个 MCP 工具内；普通 AI 使用 `write_candidate` Key 无法调用这些接口。
+说明：MCP 共 19 个工具；删除、批量修改仍仅通过 REST/管理台暴露（需要 `manage_memory` 或 `admin`），指令文档修改、密钥/备份管理仅 `admin`。
 
 ## 4. MCP 传输
 
@@ -209,13 +227,76 @@ python -m pmemory.mcp_stdio
 ### 4.3 首次接入流程（MCP 客户端提示词/工具编排）
 
 ```text
-1) memory_bootstrap()                       -> 读取系统版本、tools、read_rules、last_sync_at
+1) memory_bootstrap()                       -> 读取 global_instructions、read_rules、permissions、vocabulary、compact_index（默认已加载）、instruction_docs、tools
 2) memory_register_client(client_id, ...)   -> 记录客户端接入（首次接入时）
-3) memory_get_recent(limit=100)             -> 读取 Compact Memory 索引（或 REST GET /api/first-read）
-4) memory_search(query=当前任务关键词)        -> 获取相关记忆 ID/摘要/分数
-5) memory_get_detail(memory_id)             -> 需要精确事实时展开 detail
-6) memory_get_source(source_id)             -> 需要原文/证据时读取来源归档
+3) memory_search(query=当前任务关键词)        -> 获取相关记忆 ID/摘要/分数
+4) memory_get_detail(memory_id)             -> 需要精确事实时展开 detail
+5) memory_get_source(source_id)             -> 需要原文/证据时读取来源归档
+6) memory_get_instruction(doc_key)          -> 需要词表/迁移/纠错等详细规范时按需读取
 7) 对话出现长期有效新信息时 memory_add_candidate(...)
 ```
 
-每次新会话都必须重新执行 1、3、4，因为 AI 会话上下文不保证跨会话保留；不要重复创建用户资料或覆盖已有记忆。
+每次新会话都必须重新执行 1、3，因为 AI 会话上下文不保证跨会话保留；不要重复创建用户资料或覆盖已有记忆。客户端全局规则文件只需保留一条“每会话先调用 memory_bootstrap”的托管块（`scripts/install-client-instructions.py` 可自动写入），不再复制长文档。
+
+## 5. v0.2.0 自助接入与词表（schema 2 / protocol 1.1）
+
+`memory_bootstrap` / `GET /api/bootstrap` 新增：
+
+- `permissions`：`client_id`、`key_id`、`label`、`scopes`、`effective_scopes`、`can`（read/write_candidate/propose_term/manage_memory/manage_vocabulary/admin）、权限说明。
+- `vocabulary`：`version`、`default_domain`（`general`）、`value_formats`、`dimensions`、`domains`、全部 `ACTIVE` `terms`（含别名、定义、值格式、枚举值、示例）、`counts`。
+- `onboarding`：`summary`、`first_connect_checklist`、`workflows`（write_memory、propose_term、correct_memory、migrate_memories、handle_conflict）、`examples`（add_candidate、propose_term、reclassify、常用 REST）、`key_management`。
+- `initialization_state.vocabulary_ready / vocabulary_version`；`default_domain`。
+- 顶层字段 `domain` 出现在记忆对象、compact index 与搜索结果中；`memory_search` / `memory_add_candidate` / `memory_get_recent` / `GET /api/memories` 支持可选 `domain` 过滤或指定。
+
+### 5.1 词表 REST 端点
+
+| 方法 | 路径 | 权限 | 说明 |
+| --- | --- | --- | --- |
+| GET | `/api/vocabulary?status=ACTIVE&domain=&dimension=&category=` | read | 列出词表；status 可为 ACTIVE/PENDING/REJECTED/DEPRECATED/ALL |
+| GET | `/api/vocabulary/proposals?status=PENDING&domain=` | read | 列出待审提议 |
+| POST | `/api/vocabulary/domains` | manage_vocabulary | body：`domain`、`name`、`description` |
+| POST | `/api/vocabulary/proposals` | propose_term | 提议词条；manager 直接 ACTIVE 并可按 `domain_name/domain_description` 自动建域 |
+| POST | `/api/vocabulary/terms/{term_id}/approve` | manage_vocabulary | 通过待审词条（可带 `reason`） |
+| POST | `/api/vocabulary/terms/{term_id}/reject` | manage_vocabulary | 驳回待审词条 |
+| PATCH | `/api/vocabulary/terms/{term_id}` | manage_vocabulary | 改名/更新定义/别名/分类/值格式/枚举/示例；改名自动保留旧名为别名并重归类现有记忆 |
+| POST | `/api/vocabulary/terms/{term_id}/deprecate` | manage_vocabulary | 弃用词条（不物理删除） |
+| POST | `/api/vocabulary/terms/{term_id}/merge` | manage_vocabulary | body：`target_term_id`、`reason`；合并别名并把现有记忆改到目标标准名 |
+
+### 5.2 词表相关错误码
+
+| code | HTTP | 含义与处理 |
+| --- | --- | --- |
+| `VOCABULARY_TERM_REQUIRED` | 422 | `entity/key` 未登记；`details.suggested_arguments` 可直接传给 `memory_propose_term`，通过后重试 |
+| `VOCABULARY_TERM_PENDING` | 409 | 词条待审；等管理员通过后重试，不要重复提交同一候选 |
+| `VOCABULARY_TERM_DEPRECATED` | 422 | 词条已弃用；改用 ACTIVE 词条或提议替代词 |
+| `VOCABULARY_CATEGORY_MISMATCH` | 422 | key 绑定的 category 与候选 category 不一致；改 category 或使用该 category 下的 key |
+| `VOCABULARY_ALIAS_CONFLICT` | 409 | 标准名/别名冲突；`details` 给出已有 `term_id/canonical_name`，直接复用 |
+| `VOCABULARY_DOMAIN_REQUIRED` | 422 | 业务域不存在；manager 传 `domain_name/domain_description` 自动建域，普通调用者需管理员先建域 |
+
+### 5.3 写入校验补充
+
+- 普通 `write_candidate` / `propose_term` 调用者的未知 `entity/key` 严格拒绝并进入提议流程；`manage_vocabulary` / `admin` 调用者调用 `memory_add_candidate` 时未知 `entity/key` 自动登记为 ACTIVE（审计保留 `vocab.term.activate`）。
+- 未知 `tag` 自动登记为 ACTIVE tag 词条（低风险，所有 write_candidate 可用）。
+- `key` 的 `value_format` 在 `memory_add_candidate`、`memory_update`（value 变更时）、`memory_reclassify` 时校验：`number/integer/boolean/date/datetime/enum/json`；违反返回 `VALIDATION_ERROR`。
+- 直接调用内部 `store.add_memory`（测试/迁移脚本）自动回填 ACTIVE 词条，保持旧调用兼容。
+
+### 5.4 入门流程（与 bootstrap 一致）
+
+```text
+1) memory_bootstrap()                         -> 完整阅读 global_instructions / onboarding / permissions / vocabulary / compact_index / instruction_docs / tools / examples
+2) memory_register_client(client_id, ...)     -> 注册客户端
+3) memory_search(query=当前任务关键词)         -> 查重与召回（compact_index 已默认加载，无需再单独 first-read）
+4) 写记忆：memory_add_candidate(domain, entity, category, key, value, type, confidence, source_ids, tags, detail, reason)
+   - 缺 entity/key：memory_propose_term(...) -> manager 直接 ACTIVE；普通 Key 等待 approve -> 重试 add_candidate
+5) 改错：memory_update（内容）/ memory_reclassify（归类）/ memory_merge（重复）/ memory_restore（回滚）
+6) 规范文档：memory_get_instruction(doc_key) 按需读取 DB 托管文档（vocabulary-guide / memory-migration / correction-guide 等）
+```
+
+只读验收：`python scripts\verify-client.py --client <client>`（不会写入任何数据）。
+
+### 5.5 DB 托管指令文档与默认加载
+
+- `instruction_docs` 表存放规范正文，`instruction_doc_versions` 保存每次修改的版本快照（`PUT /api/instructions/{doc_key}` 或 CLI `python -m pmemory.cli instruction set`）。
+- 内置种子文档：`global-memory`（随 bootstrap 默认下发）、`client-onboarding`、`vocabulary-guide`、`memory-migration`、`correction-guide`。正文支持 `{{client_id}}` 占位符，读取时按当前客户端渲染。
+- 管理台“指令文档（记忆库自动下发）”可直接编辑模板；运行规范以 DB 为准，仓库不再保留重复的客户端规范长文档。
+- 客户端全局规则安装：`python scripts\install-client-instructions.py --client codex`（或 `--target` 指定 AGENTS.md/CLAUDE.md 路径，`--dry-run` 预览）；脚本从 bootstrap 拉取 `global_instructions` 正文写入托管块，开局加载即有实际全局内容，并提示每会话调用 bootstrap 获取索引与最新规则。MCP `initialize.instructions` 同样携带全局规则。

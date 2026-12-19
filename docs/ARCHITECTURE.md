@@ -13,7 +13,7 @@ pmemory.app (FastAPI)
   ├─ 限流：进程内按 (scope, key_id / 来源 IP) 滑动窗口
   ├─ 审计：所有写操作与 HTTP 错误写入 audit_log
   ├─ REST 路由 + 静态管理台 admin.html
-  └─ pmemory.mcp（14 个工具、工具调用权限映射）
+  └─ pmemory.mcp（19 个工具、工具调用权限映射）
         ▼
 pmemory.service (MemoryService)
   ├─ bootstrap / first_read
@@ -39,12 +39,13 @@ data/pmemory.sqlite3
 | `pmemory/textindex.py` | NFKC 归一化、中英文分词与 FTS 查询表达式、标签归一化 |
 | `pmemory/security.py` | API Key 签发/认证/撤销/轮换、Fernet 备份加解密 |
 | `pmemory/store.py` | SQLite schema、连接池（线程本地 + generation）、CRUD、版本、来源、冲突、客户端、审计、FTS、统计 |
-| `pmemory/service.py` | 首次读取、合并、归档、加密备份/恢复/校验 |
+| `pmemory/instructions.py` | DB 托管指令文档的默认种子与 `{{client_id}}` 渲染 |
+| `pmemory/service.py` | bootstrap 默认加载（compact_index + global_instructions）、首次读取、合并、归档、加密备份/恢复/校验 |
 | `pmemory/app.py` | FastAPI 应用工厂、中间件、REST 路由、MCP HTTP 端点、管理台 |
-| `pmemory/mcp.py` | MCP JSON-RPC `initialize` / `ping` / `tools/list` / `tools/call` 与 14 个工具实现 |
+| `pmemory/mcp.py` | MCP JSON-RPC `initialize` / `ping` / `tools/list` / `tools/call` 与 19 个工具实现 |
 | `pmemory/mcp_stdio.py` | 标准输入输出 JSON-RPC ↔ HTTP 桥接，Key 只从环境变量/参数读取 |
 | `pmemory/server.py` | `python -m pmemory.server` 入口，可选 uvicorn TLS |
-| `pmemory/cli.py` | init、key issue/revoke/rotate/list、backup create/verify/restore、doctor、reindex |
+| `pmemory/cli.py` | init、key issue/revoke/rotate/list、backup create/verify/restore、instruction list/show/set/history、doctor、reindex |
 | `pmemory/static/admin.html` | 无外部依赖的单页管理台，Key 只保存在页面内存 |
 
 ## 2. SQLite 数据模型
@@ -59,7 +60,7 @@ data/pmemory.sqlite3
 
 每次状态变化插入一行：`version_id`、`memory_id`、`version`、`event`、`reason`、`snapshot`（完整记忆快照 JSON，含 detail/source_ids/tags/时间）、`snapshot_sha256`、`created_at`、`actor_id`（执行 Key）、`client_id`。`UNIQUE(memory_id, version)`。
 
-事件类型：`ADD`、`UPDATE`、`MERGE_SOURCE`（重复候选合并来源）、`MERGE`（管理员合并主记忆）、`CONFLICT_ACCEPT`、`RESTORE`、`BATCH_UPDATE`、`DELETE`。
+事件类型：`ADD`、`UPDATE`、`MERGE_SOURCE`（重复候选合并来源）、`MERGE`（管理员合并主记忆）、`CONFLICT_ACCEPT`、`RESTORE`、`RECLASSIFY`、`BATCH_UPDATE`、`DELETE`。
 
 `restore_version` 会读取指定版本快照，将 `value/detail/status/confidence/tags/source_ids` 写回并生成一个新的版本（事件 `RESTORE`），不会删除中间历史。
 
@@ -83,8 +84,12 @@ data/pmemory.sqlite3
 
 ### meta / FTS5
 
-- `meta`：`schema_version=1`、`memory_protocol_version=1.0`、`system_name`、`initialized_at`。
+- `meta`：`schema_version=2`、`memory_protocol_version=1.1`、`system_name`、`initialized_at`、`vocabulary_version`。
 - `memory_fts`：`fts5(search_text, content='memories', content_rowid='rowid', tokenize="unicode61 remove_diacritics 2")`；`memories_ai`/`memories_ad`/`memories_au` 三个触发器与主表写操作在同一事务中同步更新。
+
+### instruction_docs / instruction_doc_versions（DB 托管指令文档）
+
+`instruction_docs` 保存当前规范正文：`doc_key`、`title`、`format`、`content`、`version`、`checksum`、`created_at`、`updated_at`、`updated_by`、`updated_client`。`instruction_doc_versions` 以 `(doc_key, version)` 保存每次创建/修改的完整快照、修改原因与操作者。初始化时自动种入 `global-memory`、`client-onboarding`、`vocabulary-guide`、`memory-migration`、`correction-guide`，不覆盖已有文档；服务端读取时把 `{{client_id}}` 渲染为当前客户端。
 
 ## 3. 中文关键词检索
 
@@ -129,7 +134,21 @@ SQLite 默认 `unicode61` 不会切分中文词，因此 P-Memory 在写入 `sea
 备份文件 `backups/pmemory-<UTC时间戳>.sqlite3.enc` 是 Fernet 密文，解密后为 canonical JSON：
 
 ```json
-{"manifest": {"format":"pmemory-backup","format_version":1,"created_at":"...","system_version":"0.1.0","schema_version":"1","database_filename":"...","database_sha256":"...","include_secrets":false,"credentials_included":false,"encrypted_file":"...","encrypted_sha256":"..."}, "database": "<SQLite 文件字节的 hex>"}
+{"manifest": {"format":"pmemory-backup","format_version":1,"created_at":"...","system_version":"0.2.0","schema_version":"2","database_filename":"...","database_sha256":"...","include_secrets":false,"credentials_included":false,"encrypted_file":"...","encrypted_sha256":"..."}, "database": "<SQLite 文件字节的 hex>"}
 ```
 
 旁边 `.manifest.json` 保存明文清单（含数据库 SHA-256、密文 SHA-256）。备份不包含 `.secrets/issued-keys.json` 与 `.secrets/backup.key`。默认保留最近 30 份（`PMEMORY_BACKUP_RETENTION`）。
+
+## 8. v0.2.0 词表与权限架构（schema 2 / protocol 1.1）
+
+- 新增表：`vocab_domains`（业务域）、`vocab_terms`（entity/key/tag 词条，含状态/版本/值格式/枚举/示例/审核字段/merged_into）、`vocab_term_aliases`（同一域+维度内标准名与别名的唯一映射）。`memories` 新增 `domain` 列并默认 `general`。
+- 初始化迁移：`MemoryStore.initialize()` 检测旧库并 `ALTER TABLE memories ADD COLUMN domain`；`meta.schema_version` 升为 `2`，`memory_protocol_version` 升为 `1.1`；`_seed_vocabulary()` 创建 `general` 域与 `user` entity，并扫描现有记忆把旧 `entity/key/tags` 自动登记为 ACTIVE 词条，旧数据不丢不改。
+- 词表版本：`meta.vocabulary_version` 每次词表变更递增；`bootstrap` / `first-read` 下发；写入/检索/归类统一通过 `_resolve_term_row` 解析标准名或别名。
+- 记忆去重键升级为 `domain + entity_term(规范名) + category + key_term(规范名)`；`memory_reclassify` 支持修改 `entity/category/key/domain/type` 并写 `RECLASSIFY` 版本。
+- 权限从三级扩展为 `read / write_candidate / propose_term / manage_memory / manage_vocabulary / admin`，`admin` 兼容全部；`write_candidate` 隐含 `read + propose_term`；`manage_vocabulary` 隐含 `read + propose_term`；`manage_memory` 隐含 `read`。
+- 限流桶按实际 scope 映射：`read`→rate_read，`write_candidate/propose_term`→rate_write，`manage_memory/manage_vocabulary/admin`→rate_admin。
+- 新增审计动作：`vocab.domain.create`、`vocab.term.propose/activate/approve/reject/update/deprecate/merge`、`memory.reclassify`。
+- `memory_bootstrap` 返回完整 `onboarding`（清单/工作流/示例）、`permissions`、`vocabulary`，让新客户端首次接入即可自助完成；MCP `initialize.instructions` 也包含首次调用 bootstrap 的指引。
+- MCP 工具由 14 个增至 19 个：新增 `memory_propose_term`、`memory_list_vocabulary`、`memory_review_term`、`memory_reclassify`、`memory_get_instruction`。
+- 新增 `instruction_docs` / `instruction_doc_versions`：运行规范（全局记忆、接入、词表、迁移、纠错）存放在 SQLite 并由 `memory_bootstrap` 自动下发；`global_instructions` 与 `compact_index` 默认加载，仓库不再维护重复的客户端规范长文档。
+- 备份/恢复自动包含新表；恢复后 `MemoryStore.initialize()` 再次执行兼容迁移与词表种子。

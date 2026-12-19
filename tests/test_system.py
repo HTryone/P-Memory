@@ -15,7 +15,7 @@ import uvicorn
 
 from pmemory.app import create_app
 from pmemory.config import Settings
-from pmemory.errors import NotFoundError
+from pmemory.errors import AppError, NotFoundError, ValidationError
 from pmemory.service import MemoryService
 
 
@@ -31,7 +31,6 @@ def isolated_settings() -> Settings:
         secrets_dir=temporary / ".secrets",
         logs_dir=temporary / "logs",
         run_dir=temporary / "run",
-        backup_key_file=temporary / ".secrets" / "backup.key",
         host="127.0.0.1",
     )
 
@@ -110,7 +109,13 @@ def test_http_auth_search_backup_restore() -> None:
         bootstrap_response = client.get("/api/bootstrap", headers=headers)
         assert bootstrap_response.status_code == 200
         bootstrap = bootstrap_response.json()
-        assert len(bootstrap["tools"]) == 14
+        assert len(bootstrap["tools"]) == 19
+        assert isinstance(bootstrap["compact_index"], list)
+        assert bootstrap["global_instructions"]["doc_key"] == "global-memory"
+        assert "memory_bootstrap" in bootstrap["global_instructions"]["text"]
+        assert bootstrap["onboarding"]["first_connect_checklist"]
+        assert bootstrap["vocabulary"]["default_domain"] == "general"
+        assert bootstrap["permissions"]["can"]["admin"] is True
 
         source = client.post(
             "/api/sources", headers=headers,
@@ -166,7 +171,7 @@ def test_http_auth_search_backup_restore() -> None:
             "/mcp/messages", headers=headers,
             json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
         ).json()
-        assert len(tools["result"]["tools"]) == 14
+        assert len(tools["result"]["tools"]) == 19
         mcp_search = client.post(
             "/mcp/messages", headers=headers,
             json={
@@ -446,14 +451,23 @@ def test_mcp_stdio_two_clients_and_permissions() -> None:
         })
         assert initialized["result"]["serverInfo"]["name"] == "pmemory"
         tools = rpc(client_a, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
-        assert len(tools["result"]["tools"]) == 14
+        assert len(tools["result"]["tools"]) == 19
         bootstrap = rpc(client_a, {
             "jsonrpc": "2.0", "id": 3, "method": "tools/call",
             "params": {"name": "memory_bootstrap", "arguments": {}},
         })
         is_error, bootstrap_payload = tool_result(bootstrap)
         assert is_error is False and bootstrap_payload["system"] == "P-Memory"
-        assert len(bootstrap_payload["tools"]) == 14
+        assert len(bootstrap_payload["tools"]) == 19
+        assert bootstrap_payload["onboarding"]["workflows"]["write_memory"]
+        assert bootstrap_payload["vocabulary"]["default_domain"] == "general"
+        assert isinstance(bootstrap_payload["compact_index"], list)
+        assert bootstrap_payload["global_instructions"]["text"].count("ai-client-a") >= 1
+        instruction_error, instruction_doc = tool_result(rpc(client_a, {
+            "jsonrpc": "2.0", "id": 23, "method": "tools/call",
+            "params": {"name": "memory_get_instruction", "arguments": {"doc_key": "client-onboarding"}},
+        }))
+        assert instruction_error is False and instruction_doc["doc_key"] == "client-onboarding"
         registered_a = rpc(client_a, {
             "jsonrpc": "2.0", "id": 4, "method": "tools/call",
             "params": {"name": "memory_register_client", "arguments": {
@@ -470,7 +484,39 @@ def test_mcp_stdio_two_clients_and_permissions() -> None:
             }},
         })
         error_flag, candidate = tool_result(candidate_response)
+        assert error_flag is True and candidate["error"]["code"] == "VOCABULARY_TERM_REQUIRED"
+        assert candidate["error"]["details"]["suggested_tool"] == "memory_propose_term"
+        proposal_response = rpc(client_a, {
+            "jsonrpc": "2.0", "id": 21, "method": "tools/call",
+            "params": {"name": "memory_propose_term", "arguments": {
+                "domain": "general", "dimension": "key", "category": "DEVICES",
+                "canonical_name": "tablet_os", "definition": "Tablet operating system",
+                "aliases": ["tablet_firmware"], "value_format": "text",
+                "examples": ["Redmi Pad SE"], "reason": "AI needs a reusable device key",
+            }},
+        })
+        proposal_error, proposal = tool_result(proposal_response)
+        assert proposal_error is False and proposal["status"] == "PENDING"
+        assert proposal["canonical_name"] == "tablet_os"
+        admin_headers = {"X-API-Key": raw_admin, "X-Client-Id": "admin-client"}
+        with httpx.Client(base_url=base, timeout=10.0) as review_client:
+            approved = review_client.post(
+                f"/api/vocabulary/terms/{proposal['term_id']}/approve",
+                headers=admin_headers, json={"reason": "approved in test"},
+            )
+            assert approved.status_code == 200, approved.text
+            assert approved.json()["status"] == "ACTIVE"
+        candidate_response = rpc(client_a, {
+            "jsonrpc": "2.0", "id": 22, "method": "tools/call",
+            "params": {"name": "memory_add_candidate", "arguments": {
+                "entity": "user", "category": "DEVICES", "key": "tablet_firmware",
+                "value": "Redmi Pad SE 红米平板", "type": "FACT", "confidence": 1.0,
+                "detail": {"note": "用户明确说明的设备"}, "tags": ["设备"], "reason": "用户明确说明",
+            }},
+        })
+        error_flag, candidate = tool_result(candidate_response)
         assert error_flag is False and candidate["candidate_status"] == "CREATED"
+        assert candidate["key"] == "tablet_os"
         memory_id = candidate["memory_id"]
 
         initialized_b = rpc(client_b, {
@@ -514,7 +560,6 @@ def test_mcp_stdio_two_clients_and_permissions() -> None:
         allowed_error, allowed_payload = tool_result(allowed_read)
         assert allowed_error is False and allowed_payload["count"] >= 1
 
-        admin_headers = {"X-API-Key": raw_admin, "X-Client-Id": "admin-client"}
         with httpx.Client(base_url=base, timeout=10.0) as client:
             clients = client.get("/api/clients", headers=admin_headers).json()
             client_ids = {item["client_id"]: item for item in clients}
@@ -539,3 +584,347 @@ def test_mcp_stdio_two_clients_and_permissions() -> None:
                 process.kill()
         server.should_exit = True
         thread.join(timeout=5)
+
+
+def _expect_code(code: str, fn) -> None:
+    try:
+        fn()
+    except AppError as exc:
+        assert exc.code == code, f"expected {code}, got {exc.code}: {exc.message}"
+        return
+    raise AssertionError(f"expected AppError {code}")
+
+
+def test_vocabulary_lifecycle_and_reclassify() -> None:
+    settings = isolated_settings()
+    service = MemoryService(settings)
+    store = service.store
+    base = {"actor_id": "key_ai", "client_id": "ai-client"}
+
+    initial = store.list_vocabulary(status="ALL")
+    assert initial["default_domain"] == "general"
+    assert any(domain["domain"] == "general" for domain in initial["domains"])
+    assert any(term["dimension"] == "entity" and term["canonical_name"] == "user" for term in initial["terms"])
+    assert store.vocab_version() >= 2
+
+    pending = store.propose_term(
+        domain="general", dimension="key", category="PREFERENCES", canonical_name="editor",
+        definition="Preferred code editor", aliases=["favorite_editor"], value_format="text",
+        examples=["VS Code"], reason="preference key", auto_approve=False, **base,
+    )
+    assert pending["status"] == "PENDING" and pending["proposal_status"] == "PENDING"
+    _expect_code("VOCABULARY_TERM_PENDING", lambda: store.add_candidate(
+        domain="general", entity="user", category="PREFERENCES", key="editor", value="VS Code",
+        memory_type="PREFERENCE", detail={}, source_ids=[], tags=[], confidence=1.0, reason="test",
+        auto_register_terms=False, **base,
+    ))
+    approved = store.approve_term(pending["term_id"], reason="ok", **base)
+    assert approved["status"] == "ACTIVE"
+    again = store.propose_term(
+        domain="general", dimension="key", category="PREFERENCES", canonical_name="editor",
+        definition="duplicate", auto_approve=False, **base,
+    )
+    assert again["already_exists"] is True and again["term_id"] == pending["term_id"]
+
+    created = store.add_candidate(
+        domain="general", entity="user", category="PREFERENCES", key="favorite_editor", value="VS Code",
+        memory_type="PREFERENCE", detail={"theme": "dark"}, source_ids=[], tags=["编辑器"],
+        confidence=1.0, reason="user confirmed", auto_register_terms=False, **base,
+    )
+    assert created["candidate_status"] == "CREATED" and created["key"] == "editor"
+    assert created["domain"] == "general"
+    duplicate = store.add_candidate(
+        domain="general", entity="user", category="PREFERENCES", key="editor", value="VS Code",
+        memory_type="PREFERENCE", detail={}, source_ids=[], tags=["编辑器"],
+        confidence=1.0, reason="repeat", auto_register_terms=False, **base,
+    )
+    assert duplicate["candidate_status"] == "DUPLICATE_MERGED"
+    assert duplicate["memory_id"] == created["memory_id"]
+    tags = store.list_vocabulary(dimension="tag")
+    assert any(term["canonical_name"] == "编辑器" for term in tags["terms"])
+
+    _expect_code("VOCABULARY_CATEGORY_MISMATCH", lambda: store.add_candidate(
+        domain="general", entity="user", category="TECHNICAL", key="editor", value="VS Code",
+        memory_type="PREFERENCE", detail={}, source_ids=[], tags=[], confidence=1.0, reason="wrong category",
+        auto_register_terms=False, **base,
+    ))
+    _expect_code("VOCABULARY_TERM_REQUIRED", lambda: store.add_candidate(
+        domain="general", entity="project", category="PREFERENCES", key="editor", value="VS Code",
+        memory_type="PREFERENCE", detail={}, source_ids=[], tags=[], confidence=1.0, reason="missing entity",
+        auto_register_terms=False, **base,
+    ))
+
+    enum_term = store.propose_term(
+        domain="general", dimension="key", category="CONFIGURATION", canonical_name="theme_mode",
+        definition="UI theme mode", value_format="enum", enum_values=["light", "dark"],
+        auto_approve=True, **base,
+    )
+    assert enum_term["status"] == "ACTIVE"
+    _expect_code("VALIDATION_ERROR", lambda: store.add_candidate(
+        domain="general", entity="user", category="CONFIGURATION", key="theme_mode", value="blue",
+        memory_type="PREFERENCE", detail={}, source_ids=[], tags=[], confidence=0.9, reason="invalid enum",
+        auto_register_terms=False, **base,
+    ))
+    valid_enum = store.add_candidate(
+        domain="general", entity="user", category="CONFIGURATION", key="theme_mode", value="dark",
+        memory_type="PREFERENCE", detail={}, source_ids=[], tags=["界面"], confidence=0.9,
+        reason="valid enum", auto_register_terms=False, **base,
+    )
+    assert valid_enum["candidate_status"] == "CREATED"
+
+    renamed = store.update_term(
+        pending["term_id"], changes={"canonical_name": "code_editor"}, reason="rename key", **base,
+    )
+    assert renamed["canonical_name"] == "code_editor"
+    assert "editor" in renamed["aliases"] and "favorite_editor" in renamed["aliases"]
+    migrated = store.get_memory(created["memory_id"])
+    assert migrated["key"] == "code_editor" and migrated["version"] == duplicate["version"] + 1
+    assert store.history(created["memory_id"])[-1]["event"] == "RECLASSIFY"
+    old_alias = store.add_candidate(
+        domain="general", entity="user", category="PREFERENCES", key="favorite_editor", value="VS Code",
+        memory_type="PREFERENCE", detail={}, source_ids=[], tags=[], confidence=1.0, reason="old alias",
+        auto_register_terms=False, **base,
+    )
+    assert old_alias["candidate_status"] == "DUPLICATE_MERGED"
+    assert old_alias["memory_id"] == created["memory_id"]
+
+    technical_key = store.propose_term(
+        domain="general", dimension="key", category="TECHNICAL", canonical_name="editor_technical",
+        definition="Technical editor fact", auto_approve=True, **base,
+    )
+    before_reclassify = store.get_memory(created["memory_id"])
+    reclassified = store.reclassify_memory(
+        created["memory_id"], category="TECHNICAL", key=technical_key["canonical_name"],
+        memory_type="FACT", reason="reclassify test", auto_register_terms=False, **base,
+    )
+    assert reclassified["category"] == "TECHNICAL"
+    assert reclassified["key"] == "editor_technical" and reclassified["type"] == "FACT"
+    assert reclassified["version"] == before_reclassify["version"] + 1
+    assert store.history(created["memory_id"])[-1]["event"] == "RECLASSIFY"
+    assert store.search_memories("VS Code", category="TECHNICAL")["count"] >= 1
+
+    old_term = store.propose_term(
+        domain="general", dimension="key", category="PREFERENCES", canonical_name="old_editor",
+        definition="legacy key", auto_approve=True, **base,
+    )
+    new_term = store.propose_term(
+        domain="general", dimension="key", category="PREFERENCES", canonical_name="new_editor",
+        definition="canonical key", auto_approve=True, **base,
+    )
+    merged_terms = store.merge_term(
+        old_term["term_id"], new_term["term_id"], reason="merge vocab", **base,
+    )
+    assert merged_terms["status"] == "DEPRECATED" and merged_terms["merged_into"] == new_term["term_id"]
+    assert "old_editor" in merged_terms["target"]["aliases"]
+    via_merge = store.add_candidate(
+        domain="general", entity="user", category="PREFERENCES", key="old_editor", value="Neovim",
+        memory_type="PREFERENCE", detail={}, source_ids=[], tags=[], confidence=0.9, reason="merged alias",
+        auto_register_terms=False, **base,
+    )
+    assert via_merge["candidate_status"] == "CREATED" and via_merge["key"] == "new_editor"
+
+    deprecated = store.propose_term(
+        domain="general", dimension="key", category="PREFERENCES", canonical_name="retired_key",
+        definition="retired", auto_approve=True, **base,
+    )
+    store.deprecate_term(deprecated["term_id"], reason="no longer used", **base)
+    _expect_code("VOCABULARY_TERM_DEPRECATED", lambda: store.add_candidate(
+        domain="general", entity="user", category="PREFERENCES", key="retired_key", value="x",
+        memory_type="PREFERENCE", detail={}, source_ids=[], tags=[], confidence=0.9, reason="deprecated",
+        auto_register_terms=False, **base,
+    ))
+
+    _expect_code("VOCABULARY_DOMAIN_REQUIRED", lambda: store.propose_term(
+        domain="business_x", dimension="key", category="FINANCE", canonical_name="quarter_target",
+        definition="quarterly target", auto_approve=False, **base,
+    ))
+    domain_term = store.propose_term(
+        domain="business_x", domain_name="业务 X", domain_description="Business domain",
+        dimension="key", category="FINANCE", canonical_name="quarter_target",
+        definition="Quarterly revenue target", value_format="number", auto_approve=True, **base,
+    )
+    assert domain_term["domain"] == "business_x" and domain_term["status"] == "ACTIVE"
+    domains = {item["domain"]: item for item in store.list_domains()}
+    assert domains["business_x"]["name"] == "业务 X"
+    business_memory = store.add_candidate(
+        domain="business_x", entity="project", category="FINANCE", key="quarter_target", value="100000",
+        memory_type="GOAL", detail={}, source_ids=[], tags=[], confidence=0.9, reason="business domain",
+        auto_register_terms=True, **base,
+    )
+    assert business_memory["candidate_status"] == "CREATED"
+    assert store.search_memories("100000", domain="business_x")["count"] >= 1
+    status, payload = store.health()["stats"]["vocab_term_count"], store.list_vocabulary(status="ALL")
+    assert status >= 10 and payload["counts"].get("ACTIVE", 0) >= 5
+
+
+def test_granular_scopes_http() -> None:
+    settings = isolated_settings()
+    service = MemoryService(settings)
+    raw_admin, _ = service.keys.issue("admin", ["read", "write_candidate", "admin"], "test-admin")
+    raw_memory, _ = service.keys.issue("memory-manager", ["manage_memory"], "memory-manager")
+    raw_vocab, _ = service.keys.issue("vocab-manager", ["manage_vocabulary"], "vocab-manager")
+    raw_propose, _ = service.keys.issue("proposer", ["propose_term"], "proposer")
+    raw_read, _ = service.keys.issue("reader", ["read"], "reader")
+    app = create_app(settings)
+    server, thread, base = launch_server(app)
+    try:
+        with httpx.Client(base_url=base, timeout=10.0) as client:
+            admin_headers = {"X-API-Key": raw_admin, "X-Client-Id": "test-admin"}
+            boot_admin = client.get("/api/bootstrap", headers=admin_headers).json()
+            assert boot_admin["permissions"]["can"]["admin"] is True
+            boot_reader = client.get("/api/bootstrap", headers={"X-API-Key": raw_read}).json()
+            assert boot_reader["permissions"]["can"] == {
+                "read": True, "write_candidate": False, "propose_term": False,
+                "manage_memory": False, "manage_vocabulary": False, "admin": False,
+            }
+            boot_memory = client.get("/api/bootstrap", headers={"X-API-Key": raw_memory}).json()
+            assert boot_memory["permissions"]["can"]["manage_memory"] is True
+            assert boot_memory["permissions"]["can"]["write_candidate"] is False
+            boot_vocab = client.get("/api/bootstrap", headers={"X-API-Key": raw_vocab}).json()
+            assert boot_vocab["permissions"]["can"]["manage_vocabulary"] is True
+
+            memory = client.post("/api/memories/candidates", headers=admin_headers, json={
+                "entity": "user", "category": "PREFERENCES", "key": "scope_editor", "value": "VS Code",
+                "type": "PREFERENCE", "confidence": 1.0, "reason": "scope test",
+            }).json()
+            memory_id = memory["memory_id"]
+            memory_headers = {"X-API-Key": raw_memory, "X-Client-Id": "memory-manager"}
+            updated = client.put(f"/api/memories/{memory_id}", headers=memory_headers, json={
+                "value": "Neovim", "reason": "manager update",
+            })
+            assert updated.status_code == 200, updated.text
+            assert client.put(f"/api/memories/{memory_id}", headers={"X-API-Key": raw_vocab}, json={
+                "value": "bad", "reason": "vocab manager cannot edit memory",
+            }).status_code == 403
+            assert client.get("/api/keys", headers=memory_headers).status_code == 403
+
+            proposal = client.post("/api/vocabulary/proposals", headers={"X-API-Key": raw_propose}, json={
+                "dimension": "key", "category": "TECHNICAL", "canonical_name": "proposed_only",
+                "definition": "proposer key",
+            })
+            assert proposal.status_code == 200, proposal.text
+            assert proposal.json()["status"] == "PENDING"
+            assert client.post("/api/memories/candidates", headers={"X-API-Key": raw_propose}, json={
+                "entity": "user", "category": "TECHNICAL", "key": "proposed_only", "value": "x",
+                "type": "INFERENCE", "confidence": 0.5,
+            }).status_code == 403
+            vocab_headers = {"X-API-Key": raw_vocab, "X-Client-Id": "vocab-manager"}
+            approved = client.post(
+                f"/api/vocabulary/terms/{proposal.json()['term_id']}/approve",
+                headers=vocab_headers, json={"reason": "scope approval"},
+            )
+            assert approved.status_code == 200 and approved.json()["status"] == "ACTIVE"
+            auto_active = client.post("/api/vocabulary/proposals", headers=vocab_headers, json={
+                "dimension": "key", "category": "TECHNICAL", "canonical_name": "manager_term",
+                "definition": "auto active",
+            })
+            assert auto_active.status_code == 200 and auto_active.json()["status"] == "ACTIVE"
+            assert client.post("/api/vocabulary/proposals", headers=memory_headers, json={
+                "dimension": "key", "category": "TECHNICAL", "canonical_name": "memory_term",
+            }).status_code == 403
+            assert client.get("/api/vocabulary", headers=admin_headers).json()["default_domain"] == "general"
+            assert client.get("/api/vocabulary/proposals", headers=admin_headers).json()["terms"] == []
+    finally:
+        server.should_exit = True
+        thread.join(timeout=5)
+
+
+def test_db_instructions_and_default_loading() -> None:
+    settings = isolated_settings()
+    service = MemoryService(settings)
+    raw_admin, _ = service.keys.issue("admin", ["read", "write_candidate", "admin"], "instr-admin")
+    raw_write, _ = service.keys.issue("writer", ["read", "write_candidate"], "instr-writer")
+    store = service.store
+    store.propose_term(
+        domain="general", dimension="key", category="USER_PROFILE", canonical_name="city",
+        definition="city of residence", value_format="text", auto_approve=True,
+        actor_id="test", client_id="test",
+    )
+    store.add_candidate(
+        domain="general", entity="user", category="USER_PROFILE", key="city", value="上海",
+        memory_type="FACT", detail={}, source_ids=[], tags=[], confidence=1.0, reason="test",
+        auto_register_terms=False, actor_id="test", client_id="test",
+    )
+    app = create_app(settings)
+    server, thread, base = launch_server(app)
+    admin_headers = {"X-API-Key": raw_admin, "X-Client-Id": "instr-admin"}
+    writer_headers = {"X-API-Key": raw_write, "X-Client-Id": "writer-client"}
+    try:
+        with httpx.Client(base_url=base, timeout=10.0) as client:
+            boot = client.get("/api/bootstrap", headers=writer_headers).json()
+            assert boot["compact_index_count"] == 1 and len(boot["compact_index"]) == 1
+            assert boot["compact_index"][0]["key"] == "city"
+            assert boot["compact_index_limit"] == 100 and boot["compact_index_truncated"] is False
+            assert boot["global_instructions"]["doc_key"] == "global-memory"
+            assert "writer-client" in boot["global_instructions"]["text"]
+            assert boot["initialization_state"]["compact_index_loaded"] is True
+            assert boot["initialization_state"]["global_instructions_loaded"] is True
+            docs = {doc["doc_key"]: doc for doc in boot["instruction_docs"]}
+            assert {
+                "global-memory", "client-onboarding", "vocabulary-guide",
+                "memory-migration", "correction-guide",
+            }.issubset(docs)
+            assert "content" not in docs["global-memory"]
+            listed = client.get("/api/instructions", headers=writer_headers).json()
+            assert listed["count"] == len(listed["docs"]) and listed["count"] >= 2
+            onboarding = client.get("/api/instructions/client-onboarding", headers=writer_headers).json()
+            assert onboarding["doc_key"] == "client-onboarding" and onboarding["version"] == 1
+            assert "memory_bootstrap" in onboarding["text"]
+            first = client.get("/api/first-read?limit=5", headers=writer_headers).json()
+            assert first["compact_index"][0]["key"] == "city"
+            assert first["global_instructions"]["doc_key"] == "global-memory"
+            limited = client.get("/api/bootstrap?compact_limit=1", headers=writer_headers).json()
+            assert limited["compact_index_limit"] == 1 and limited["compact_index_count"] == 1
+
+            forbidden = client.put(
+                "/api/instructions/global-memory", headers=writer_headers, json={"content": "hacked"}
+            )
+            assert forbidden.status_code == 403
+            old_text = boot["global_instructions"]["text"]
+            updated = client.put("/api/instructions/global-memory", headers=admin_headers, json={
+                "title": "Custom Global",
+                "content": "CUSTOM RULES for {{client_id}}; call memory_bootstrap first.",
+                "reason": "test admin update",
+            })
+            assert updated.status_code == 200, updated.text
+            body = updated.json()
+            assert body["version"] == 2 and body["changed"] is True
+            again = client.put("/api/instructions/global-memory", headers=admin_headers, json={
+                "title": "Custom Global",
+                "content": "CUSTOM RULES for {{client_id}}; call memory_bootstrap first.",
+                "reason": "same content",
+            }).json()
+            assert again["changed"] is False and again["version"] == 2
+            boot2 = client.get("/api/bootstrap", headers=writer_headers).json()
+            assert boot2["global_instructions"]["text"] == (
+                "CUSTOM RULES for writer-client; call memory_bootstrap first."
+            )
+            assert boot2["global_instructions"]["version"] == 2
+            history = client.get("/api/instructions/global-memory/history", headers=writer_headers).json()
+            assert [item["version"] for item in history["versions"]] == [2, 1]
+            history_full = client.get(
+                "/api/instructions/global-memory/history?include_content=true", headers=writer_headers
+            ).json()
+            assert history_full["versions"][1]["content"] == old_text.replace("writer-client", "{{client_id}}")
+
+            created = client.put("/api/instructions/project-guide", headers=admin_headers, json={
+                "title": "Project Guide", "content": "PROJECT GUIDE {{client_id}}", "reason": "new doc",
+            }).json()
+            assert created["created"] is True and created["version"] == 1
+            boot3 = client.get("/api/bootstrap", headers=writer_headers).json()
+            assert any(doc["doc_key"] == "project-guide" for doc in boot3["instruction_docs"])
+            project_doc = client.get("/api/instructions/project-guide", headers=writer_headers).json()
+            assert project_doc["text"] == "PROJECT GUIDE writer-client"
+            assert client.get("/api/instructions/not-exist", headers=writer_headers).status_code == 404
+    finally:
+        server.should_exit = True
+        thread.join(timeout=5)
+
+    reopened = MemoryService(settings)
+    assert len(reopened.store.list_instruction_docs()) >= 3
+    assert reopened.get_instruction("global-memory", "after-restart")["text"] == (
+        "CUSTOM RULES for after-restart; call memory_bootstrap first."
+    )
+    assert reopened.get_instruction("global-memory", "after-restart")["version"] == 2
+    assert reopened.bootstrap("after-restart")["global_instructions"]["version"] == 2
+    assert reopened.store.health()["stats"]["instruction_doc_count"] >= 3

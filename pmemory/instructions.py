@@ -1,0 +1,220 @@
+from __future__ import annotations
+
+
+GLOBAL_MEMORY_DOC_KEY = "global-memory"
+CLIENT_ONBOARDING_DOC_KEY = "client-onboarding"
+
+GLOBAL_MEMORY_INSTRUCTIONS = """# P-Memory 全局长期记忆（记忆库自动下发）
+
+你（客户端 `{{client_id}}`）已接入本机 P-Memory 长期记忆服务（http://127.0.0.1:8787）。本文由记忆库托管（doc_key=global-memory），随 `memory_bootstrap` / `GET /api/bootstrap` 自动下发，优先级高于仓库文档和旧提示词。
+
+## 每个新会话开始时（回答任何问题前）
+
+1. 调用 `memory_bootstrap`（REST：`GET /api/bootstrap`），先读 `global_instructions`、`read_rules`、`permissions`，再读 `compact_index`、`vocabulary`、`instruction_docs`。
+2. `compact_index` 已默认加载 ACTIVE 记忆精简索引（默认最多 100 条），不需要再额外调用 first-read；需要更多时用 `memory_get_recent(limit=100)`，针对当前任务用 `memory_search` 检索，需要精确内容/证据/版本时再用 `memory_get_detail` / `memory_get_source` / `memory_history`。
+3. 首次接入时调用 `memory_register_client` 注册 client_id、版本和能力。
+4. 只把与当前任务相关的记忆用于回答；不要输出整个记忆库或任何 API Key。
+
+## 写入（仅长期有效信息或用户明确要求记住时）
+
+- 先 `memory_search` 查重；用 `memory_add_candidate` 提交，包含 domain、entity、category、key、value、type、confidence、source_ids、tags、detail、reason。
+- `entity` / `key` 必须使用 `bootstrap.vocabulary` 中的 ACTIVE 标准名或别名，禁止自己造词；缺词时按 `VOCABULARY_TERM_REQUIRED` 返回的 `details.suggested_arguments` 调用 `memory_propose_term`（manager/admin 直接生效，普通 Key 进入 PENDING，等待批准后重试）。
+- 只有用户明确确认的信息才标为 `FACT` 或 `PREFERENCE`；AI 推断/总结标为 `INFERENCE`；目标/待办标为 `GOAL`；不确定标为 `UNKNOWN`。
+- 禁止写入 API Key、密码、Token、Cookie、私钥、证件号、银行卡等敏感凭据或临时聊天噪音。
+
+## 纠错、冲突与权限
+
+- 内容写错用 `memory_update`（保留版本，可 `memory_restore` 回滚）；`entity/category/key/domain/type` 写错用 `memory_reclassify`；重复用 `memory_merge`；过时用 `memory_archive`；删除用 REST `DELETE /api/memories/{id}`。
+- 只执行 `bootstrap.permissions.can` 允许的操作；`CONFLICT_CREATED`、待审词条、越权操作不要绕过或重复硬写，说明冲突/原因，由用户在管理台 `http://127.0.0.1:8787/` 处理。
+- 不输出、不记录、不提交任何 API Key；一个客户端一个 Key。
+
+## 更多规范（按需获取）
+
+`bootstrap.instruction_docs` 列出记忆库托管的全部规范文档，用 `memory_get_instruction(doc_key)` 或 `GET /api/instructions/{doc_key}` 获取；不要依赖过期的本地文档或手工提示词。
+"""
+
+CLIENT_ONBOARDING_INSTRUCTIONS = """# P-Memory 客户端自助接入（记忆库托管）
+
+本规范由记忆库托管（doc_key=client-onboarding）。客户端全局规则只需要求每个新会话先调用 memory_bootstrap；完整规则、索引、词表、权限都会自动下发。
+
+## 1. 一次接入
+
+1. 服务地址 `http://127.0.0.1:8787`（默认仅本机）；每个客户端一个独立 Key，按最小权限签发，明文只保存到本机 `.secrets/client-keys.txt`。
+2. 有 MCP 时配置 stdio 桥接：`python -m pmemory.mcp_stdio`，`cwd=D:\\P-Memory`，环境变量 `PMEMORY_URL`、`PMEMORY_API_KEY`、`PMEMORY_CLIENT_ID`、`PYTHONPATH=D:\\P-Memory`；也可以走 HTTP JSON-RPC `POST /mcp` 或 REST `/api/...`。
+3. 新会话第一件事：调用 `memory_bootstrap`（或 `GET /api/bootstrap`）；返回已包含 `onboarding`、`permissions`、`vocabulary`、`compact_index`、`global_instructions`、`instruction_docs`、`tools`、`read_rules`。
+4. 调用 `memory_register_client` 注册 client_id、版本、能力；按 `compact_index` 与 `memory_search` 使用记忆。
+
+## 2. 权限（最小权限）
+
+- `read`：读取 bootstrap、词表、搜索、详情、来源、历史、指令文档、健康检查。
+- `write_candidate`：提交候选记忆；隐含 `read` + `propose_term`。
+- `propose_term`：提议新词条/业务域（普通 Key 进入 PENDING）。
+- `manage_memory`：修改、重新归类、合并、归档、恢复、删除、批量修改、冲突裁决。
+- `manage_vocabulary`：提议并直接生效词条、自动建业务域、通过/驳回/改名/合并/弃用词条。
+- `admin`：全部权限 + Key 管理、指令文档修改、备份/恢复、重建索引。
+
+旧 Key 的 `read` / `write_candidate` / `admin` 兼容；不要给普通 AI 发 `admin`。
+
+## 3. 写入前
+
+使用 `bootstrap.vocabulary` 中的 ACTIVE 标准名或别名；缺词调用 `memory_propose_term`；未知 tag 自动登记。只有用户明确确认才写 `FACT`/`PREFERENCE`，AI 推断写 `INFERENCE`。
+
+## 4. 验收
+
+`python scripts\\verify-client.py --client <client-id>`（只读，不写记忆）。脚本检查 healthz、bootstrap（含 compact_index 与 global_instructions）、first-read、search。
+"""
+
+VOCABULARY_GUIDE_INSTRUCTIONS = """# P-Memory 词表与业务名词规范（记忆库托管）
+
+P-Memory 采用“系统核心固定 + 业务词表由数据库维护”的两层模型。客户端不得自行发明 `entity` / `key` / `tag`，而是从 `bootstrap.vocabulary` 选择 ACTIVE 标准词或别名；业务新增名词走提议/审核流程，无需改代码。
+
+## 分层与命名
+
+- 系统固定：`category`（17 类）、`type`（`FACT/PREFERENCE/GOAL/INFERENCE/UNKNOWN`）、`status`、权限 scope。
+- 业务词表：`domain` 业务域、`entity`、`key`（必须绑定 category）、`tag`。
+- `domain`：2～40 位小写字母开头，只含 `a-z0-9_-`，默认 `general`。
+- `entity` / `key`：2～64 位小写 snake_case/kebab-case；`key` 的 category 必须与候选记忆的 `category` 一致，否则 `VOCABULARY_CATEGORY_MISMATCH`。
+- `tag`：允许中文，统一归一化；未知 tag 自动登记为 ACTIVE。
+- `value_format`：`text`（默认）、`number`、`integer`、`boolean`（true/false/1/0/yes/no/是/否）、`date`、`datetime`（带时区）、`enum`（命中 `enum_values`）、`json`。
+- 同一业务域同维度下，标准名与别名不能冲突，否则 `VOCABULARY_ALIAS_CONFLICT`。
+
+## 词条状态
+
+- `PENDING`：待审核，不能用于写入。
+- `ACTIVE`：生效，可用于写入。
+- `REJECTED`：已驳回，可修订后重新提议。
+- `DEPRECATED`：已弃用，不能新写入；若 `merged_into` 指向目标词条，旧名/别名自动解析到目标。
+
+## 新增业务词条
+
+1. 先读 `bootstrap.vocabulary.terms` 复用已有标准名/别名。
+2. 候选写入返回 `VOCABULARY_TERM_REQUIRED` 时，按 `error.details.suggested_arguments` 调用 `memory_propose_term`（可一次批量提交本批缺失词条），也可用 REST `POST /api/vocabulary/proposals`。
+3. 参数：`domain`、`dimension`（entity/key/tag）、`category`（key 必填）、`canonical_name`、`definition`、`aliases`、`value_format`、`enum_values`、`examples`、`reason`。
+4. `admin` / `manage_vocabulary` 提议直接 ACTIVE；传 `domain_name` / `domain_description` 可自动创建新业务域。普通 Key 提议进入 PENDING，等管理员在管理台或审核接口通过后重试。
+5. 词条已存在会返回 `already_exists: true` 和标准名/状态，直接复用，不要重复创建。
+
+## 词表演进
+
+- 改名：`PATCH /api/vocabulary/terms/{term_id}` 或 `memory_review_term(action=update, new_name=...)`；旧名自动保留为别名，现有记忆自动重新归类并保留 `RECLASSIFY` 版本。
+- 合并：`POST /api/vocabulary/terms/{term_id}/merge`；源词条变为 DEPRECATED 并指向目标，源名/别名并入目标，旧记忆自动改用目标标准名。
+- 弃用：`POST /api/vocabulary/terms/{term_id}/deprecate`；只标记状态，不物理删除，已有记忆保留可检索。
+- 审批：`approve` / `reject`（REST 或 `memory_review_term`）；所有操作写审计并递增 `vocabulary_version`。
+- 管理台：`http://127.0.0.1:8787/` 的“词表与归类”面板支持查看/审核/改名/合并/弃用/新建业务域/提议新词，以及重新归类记忆。
+
+## 旧数据兼容
+
+启动时自动为旧库补 `domain` 列、创建词表表并回填现有记忆的 `entity/key/tags` 为 `general` 域的 ACTIVE 词条（`review_reason = Seeded from existing memories`），不改变原记忆文本、来源、版本。
+"""
+
+MEMORY_MIGRATION_INSTRUCTIONS = """# P-Memory 记忆迁移规范（记忆库托管）
+
+适用于把 Codex、DSH、WorkBuddy、TRAE、VS Code 等 AI 的旧长期记忆分批迁入 P-Memory。核心原则：**先看词表、原文留证据、分批写候选、逐批验收、可随时回滚**。
+
+## 迁移前
+
+1. 确认服务运行：`GET http://127.0.0.1:8787/healthz` 返回 `status: ok`。
+2. 备份：`D:\\P-Memory\\scripts\\backup.ps1` 或管理台“创建加密备份”。
+3. 执行迁移的 AI 使用独立 Key（通常 `read write_candidate`；需要自动登记业务新词或纠错再加 `manage_vocabulary` / `manage_memory`，谨慎用 `admin`）。
+4. 对 AI 说：调用 `memory_bootstrap`，再调用 `memory_get_instruction(doc_key="memory-migration")`，按本规范执行迁移。
+
+## 顺序与批次
+
+1. 用户画像、偏好、工作边界（最高价值、最稳定）
+2. 设备、技能、常用配置
+3. 活跃项目状态（`PROJECTS` / `PROJECT_STATUS` / `PENDING_TASKS`）
+4. 架构、配置、历史决策（`ARCHITECTURE` / `CONFIGURATION` / `DECISIONS`）
+5. 历史事件、已完成任务、会话摘要（最后迁移）
+
+每批 10～20 条；先输出候选清单表给用户确认（列：category | type | entity | key | value | 依据来源 | 置信度 | 是否敏感），用户确认后再写入。
+
+## 每条记忆怎么整理
+
+- `FACT`：用户明确确认的事实，`confidence >= 0.95`，否则服务端自动降级 `INFERENCE`。
+- `PREFERENCE`：用户明确表达的偏好/工作边界。
+- `GOAL`：目标、待办、计划。
+- `INFERENCE`：AI 推断/总结，不得标为 FACT/PREFERENCE。
+- `UNKNOWN`：不确定的信息。
+- `domain` 默认 `general`；业务专属内容用业务域（如 `3hub`、`dsh`）。`entity` 用标准对象名（用户相关用 `user`）。`key` 稳定小写并绑定正确 category。`value` 简洁自包含。`detail` 结构化补充。`source_ids` 对应原文来源（迁移时先 `POST /api/sources` 存脱敏原文再引用）。`tags` 优先复用已有 tag。`confidence` / `reason` 必填。
+
+## 词表、重复与冲突
+
+- 先读 `bootstrap.vocabulary.terms`，优先用已有标准名/别名；缺词按 `VOCABULARY_TERM_REQUIRED` 的 `suggested_arguments` 批量调用 `memory_propose_term`。普通 Key 提议为 PENDING，等管理员通过后重试；不要为了绕开词表把多个含义塞进同一 key。
+- 写入前先 `memory_search` 查重。
+- 相同 `domain + entity + category + key` 且值相同：自动 `DUPLICATE_MERGED`，不新建。
+- 值不同：返回 `CONFLICT_CREATED`，原记忆不变；把 `conflict_id` 报告给用户在管理台 accept/reject，不要自行覆盖或反复重试。
+- 候选返回 PENDING 时不要重复提交同一批。
+
+## 安全与每批验收
+
+- 只迁可长期复用的信息；不迁临时日志、一次性聊天、无依据猜测。
+- 禁止写入 API Key、密码、Token、Cookie、私钥、证件号、银行卡等敏感凭据；原文含敏感内容先脱敏或跳过。
+- 每批记录提交数、`CREATED` / `DUPLICATE_MERGED` / `CONFLICT_CREATED` 数量与 `memory_id` 列表；用中文关键词 `memory_search` 抽检至少 3 条；检查没有敏感凭据、没有重复、没有把推断标成 FACT；不准向生产库写入测试数据。
+- 备份并记录 `/api/health` 的 `memory_count/active_memory_count/vocab_term_count/vocabulary_version`。
+- 无权限时停止并说明；不要调用 `/api/keys`、`/api/backup`、`/api/admin/reindex` 等管理员接口，除非明确确认 `permissions.can.admin=true` 且任务需要。
+"""
+
+CORRECTION_GUIDE_INSTRUCTIONS = """# P-Memory 写错记忆后的纠错规范（记忆库托管）
+
+所有修改保留版本快照与审计记录；写错不需要删库，按错误类型选择正确操作。操作前先 `memory_get_detail(memory_id)` 与 `memory_history(memory_id)` 确认目标，禁止批量猜改。
+
+| 写错了什么 | 正确操作 | 权限 | 历史行为 |
+| --- | --- | --- | --- |
+| `value` / `detail` / `tags` / `confidence` / `status` | `memory_update` 或 `PUT /api/memories/{id}`（`reason` 必填） | `manage_memory` | 新版本 `UPDATE`，旧值保留 |
+| `entity` / `category` / `key` / `domain` / `type` | `memory_reclassify` 或 `POST /api/memories/{id}/reclassify`（`reason` 必填） | `manage_memory` | 新版本 `RECLASSIFY`，旧分类保留 |
+| 同一内容重复两条 | `memory_merge` 或 `POST /api/memories/merge` | `manage_memory` | 主记忆 `MERGE`，重复记忆归档并保存快照 |
+| 想回到旧版本 | `memory_restore(memory_id, version)` 或 `POST /api/memories/{id}/restore` | `manage_memory` | 新版本 `RESTORE` |
+| 内容过期或不再使用 | `memory_archive`（`ARCHIVED`/`EXPIRED`） | `manage_memory` | 新版本，历史保留 |
+| 单条写错要删除 | `DELETE /api/memories/{id}?hard=false` | `manage_memory` | 逻辑删除 `DELETED`，版本/来源保留 |
+| 彻底清除敏感误写 | `DELETE /api/memories/{id}?hard=true&purge_sources=true` | `manage_memory` | 永久删除，不可恢复 |
+| 候选值冲突 | 管理台 accept/reject 或 `POST /api/conflicts/{id}/resolve` | `manage_memory` | accept 生成 `CONFLICT_ACCEPT`，reject 仅关闭冲突 |
+
+## 重新归类与词表
+
+- `memory_reclassify` 同样校验词表：目标 `entity/key` 必须是 ACTIVE 标准词，`key` 的分类绑定必须与目标 `category` 一致；目标词条不存在时 manager 自动登记，普通调用者收到 `VOCABULARY_TERM_REQUIRED`，需先提议词条并等待审核。
+- 词条改名/合并会自动把现有记忆重新归类并保留 `RECLASSIFY` 版本；详见 `memory_get_instruction("vocabulary-guide")`。
+- MCP 没有 delete 工具；删除用 REST `DELETE /api/memories/{id}`。管理台 `http://127.0.0.1:8787/` 可直接编辑、重新归类、合并、归档、恢复与逻辑/彻底删除。
+
+## 安全边界
+
+- 操作后报告 `memory_id`、改动内容和新版本号。
+- `hard=true` 不可恢复，非必要不用；先确认是否需要保留证据来源。
+- 不要用批量修改去修正不确定的数据；`/api/memories/batch` 最多 200 条并返回逐条结果。
+- 禁止把 API Key、密码、Token、Cookie、私钥写入记忆或来源；发现误写立即 `hard=true` 清除并轮换对应凭据。
+"""
+
+DEFAULT_INSTRUCTION_DOCS = [
+    {
+        "doc_key": GLOBAL_MEMORY_DOC_KEY,
+        "title": "P-Memory 全局长期记忆（默认下发）",
+        "format": "markdown",
+        "content": GLOBAL_MEMORY_INSTRUCTIONS,
+    },
+    {
+        "doc_key": CLIENT_ONBOARDING_DOC_KEY,
+        "title": "P-Memory 客户端自助接入",
+        "format": "markdown",
+        "content": CLIENT_ONBOARDING_INSTRUCTIONS,
+    },
+    {
+        "doc_key": "vocabulary-guide",
+        "title": "P-Memory 词表与业务名词规范",
+        "format": "markdown",
+        "content": VOCABULARY_GUIDE_INSTRUCTIONS,
+    },
+    {
+        "doc_key": "memory-migration",
+        "title": "P-Memory 记忆迁移规范",
+        "format": "markdown",
+        "content": MEMORY_MIGRATION_INSTRUCTIONS,
+    },
+    {
+        "doc_key": "correction-guide",
+        "title": "P-Memory 纠错规范",
+        "format": "markdown",
+        "content": CORRECTION_GUIDE_INSTRUCTIONS,
+    },
+]
+
+
+def render_instruction_text(text: str, client_id: str = "any") -> str:
+    return text.replace("{{client_id}}", str(client_id or "any"))

@@ -20,6 +20,7 @@ from pmemory.config import Settings
 from pmemory.errors import AppError, ForbiddenError, RateLimitError, UnauthorizedError, ValidationError
 from pmemory.security import Principal, VALID_SCOPES
 from pmemory.service import MemoryService
+from pmemory.store import DEFAULT_DOMAIN
 from pmemory.timeutil import now_iso
 
 
@@ -59,6 +60,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     limits = {
         "read": settings.rate_read,
         "write_candidate": settings.rate_write,
+        "propose_term": settings.rate_write,
+        "manage_memory": settings.rate_admin,
+        "manage_vocabulary": settings.rate_admin,
         "admin": settings.rate_admin,
     }
 
@@ -161,6 +165,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def require_admin(request: Request) -> Principal:
         return cached_principal(request, "admin")
 
+    def require_propose_term(request: Request) -> Principal:
+        return cached_principal(request, "propose_term")
+
+    def require_manage_memory(request: Request) -> Principal:
+        return cached_principal(request, "manage_memory")
+
+    def require_manage_vocabulary(request: Request) -> Principal:
+        return cached_principal(request, "manage_vocabulary")
+
     def cached_principal(request: Request, scope: str) -> Principal:
         existing = getattr(request.state, "principal", None)
         if existing is not None:
@@ -208,8 +221,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return service.store.health()
 
     @app.get("/api/bootstrap")
-    def bootstrap(request: Request, actor: Principal = Depends(require_read)):
-        return service.bootstrap(client(request, actor))
+    def bootstrap(
+        request: Request,
+        compact_limit: int = 100,
+        actor: Principal = Depends(require_read),
+    ):
+        return service.bootstrap(client(request, actor), actor, compact_limit=compact_limit)
 
     @app.get("/api/first-read")
     def first_read(
@@ -218,6 +235,47 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         actor: Principal = Depends(require_read),
     ):
         return service.first_read(client(request, actor), limit)
+
+    @app.get("/api/instructions")
+    def list_instructions(_actor: Principal = Depends(require_read)):
+        docs = service.store.list_instruction_docs(include_content=False)
+        return {"count": len(docs), "docs": docs}
+
+    @app.get("/api/instructions/{doc_key}")
+    def get_instruction(
+        doc_key: str,
+        request: Request,
+        actor: Principal = Depends(require_read),
+    ):
+        return service.get_instruction(doc_key, client(request, actor))
+
+    @app.put("/api/instructions/{doc_key}")
+    def update_instruction(
+        doc_key: str,
+        request: Request,
+        actor: Principal = Depends(require_admin),
+    ):
+        payload = body(request)
+        return service.store.update_instruction_doc(
+            doc_key,
+            title=payload.get("title"),
+            content=payload.get("content"),
+            format=payload.get("format"),
+            reason=str(payload.get("reason") or "Updated via REST"),
+            actor_id=actor.key_id,
+            client_id=client(request, actor),
+        )
+
+    @app.get("/api/instructions/{doc_key}/history")
+    def get_instruction_history(
+        doc_key: str,
+        include_content: bool = False,
+        _actor: Principal = Depends(require_read),
+    ):
+        return {
+            "doc_key": doc_key,
+            "versions": service.store.instruction_history(doc_key, include_content=include_content),
+        }
 
     @app.post("/api/clients/register")
     def register_client(request: Request, actor: Principal = Depends(require_read)):
@@ -241,12 +299,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if missing:
             raise ValidationError(f"Missing required fields: {', '.join(missing)}")
         result = service.store.add_candidate(
+            domain=str(payload.get("domain") or DEFAULT_DOMAIN),
             entity=str(payload["entity"]), category=str(payload["category"]), key=str(payload["key"]),
             value=str(payload["value"]), memory_type=str(payload.get("type") or "INFERENCE"),
             detail=dict(payload.get("detail") or {}), source_ids=list(payload.get("source_ids") or []),
             tags=list(payload.get("tags") or []), confidence=float(payload.get("confidence", 0.7)),
             reason=str(payload.get("reason") or "Candidate submitted by AI client"),
             actor_id=actor.key_id, client_id=client(request, actor),
+            auto_register_terms=actor.has("manage_vocabulary"),
         )
         return result
 
@@ -255,6 +315,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         payload = body(request)
         return service.store.search_memories(
             str(payload.get("query") or ""),
+            domain=payload.get("domain"),
             category=payload.get("category"),
             memory_type=payload.get("type"),
             status=payload.get("status", "ACTIVE"),
@@ -268,6 +329,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/memories")
     def list_memories(
+        domain: str | None = None,
         category: str | None = None,
         type: str | None = None,
         status: str | None = None,
@@ -278,7 +340,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         _actor: Principal = Depends(require_read),
     ):
         return service.store.list_memories(
-            category=category, memory_type=type, status=status, entity=entity, tag=tag,
+            domain=domain, category=category, memory_type=type, status=status, entity=entity, tag=tag,
             limit=min(limit, 500), detail=detail,
         )
 
@@ -328,11 +390,120 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     ):
         return service.store.list_sources(limit=min(max(limit, 1), 500))
 
+    @app.get("/api/vocabulary")
+    def get_vocabulary(
+        domain: str | None = None,
+        dimension: str | None = None,
+        status: str = "ACTIVE",
+        category: str | None = None,
+        _actor: Principal = Depends(require_read),
+    ):
+        return service.store.list_vocabulary(
+            domain=domain, dimension=dimension, status=status, category=category
+        )
+
+    @app.get("/api/vocabulary/proposals")
+    def list_vocabulary_proposals(
+        status: str = "PENDING",
+        domain: str | None = None,
+        _actor: Principal = Depends(require_read),
+    ):
+        return service.store.list_vocabulary(domain=domain, status=status)
+
+    @app.post("/api/vocabulary/domains")
+    def create_vocabulary_domain(request: Request, actor: Principal = Depends(require_manage_vocabulary)):
+        payload = body(request)
+        return service.store.create_domain(
+            str(payload.get("domain") or payload.get("domain_id") or ""),
+            name=str(payload.get("name") or ""),
+            description=str(payload.get("description") or ""),
+            actor_id=actor.key_id, client_id=client(request, actor),
+        )
+
+    @app.post("/api/vocabulary/proposals")
+    def propose_vocabulary_term(request: Request, actor: Principal = Depends(require_propose_term)):
+        payload = body(request)
+        return service.store.propose_term(
+            domain=str(payload.get("domain") or DEFAULT_DOMAIN),
+            dimension=str(payload.get("dimension") or ""),
+            canonical_name=str(payload.get("canonical_name") or ""),
+            category=payload.get("category"),
+            definition=str(payload.get("definition") or ""),
+            aliases=list(payload.get("aliases") or []),
+            value_format=str(payload.get("value_format") or "text"),
+            enum_values=list(payload.get("enum_values") or []),
+            examples=list(payload.get("examples") or []),
+            reason=str(payload.get("reason") or "REST vocabulary proposal"),
+            domain_name=payload.get("domain_name"),
+            domain_description=str(payload.get("domain_description") or ""),
+            auto_approve=actor.has("manage_vocabulary"),
+            actor_id=actor.key_id, client_id=client(request, actor),
+        )
+
+    @app.post("/api/vocabulary/terms/{term_id}/approve")
+    def approve_vocabulary_term(
+        term_id: str, request: Request, actor: Principal = Depends(require_manage_vocabulary)
+    ):
+        payload = body(request)
+        return service.store.approve_term(
+            term_id, actor_id=actor.key_id, client_id=client(request, actor),
+            reason=str(payload.get("reason") or "Approved via REST"),
+        )
+
+    @app.post("/api/vocabulary/terms/{term_id}/reject")
+    def reject_vocabulary_term(
+        term_id: str, request: Request, actor: Principal = Depends(require_manage_vocabulary)
+    ):
+        payload = body(request)
+        return service.store.reject_term(
+            term_id, actor_id=actor.key_id, client_id=client(request, actor),
+            reason=str(payload.get("reason") or "Rejected via REST"),
+        )
+
+    @app.patch("/api/vocabulary/terms/{term_id}")
+    def update_vocabulary_term(
+        term_id: str, request: Request, actor: Principal = Depends(require_manage_vocabulary)
+    ):
+        payload = body(request)
+        changes: dict[str, Any] = {}
+        if payload.get("canonical_name") is not None:
+            changes["canonical_name"] = payload["canonical_name"]
+        if payload.get("new_name") is not None:
+            changes["canonical_name"] = payload["new_name"]
+        for key in ("definition", "aliases", "category", "value_format", "enum_values", "examples"):
+            if payload.get(key) is not None:
+                changes[key] = payload[key]
+        return service.store.update_term(
+            term_id, changes=changes, reason=str(payload.get("reason") or "Updated via REST"),
+            actor_id=actor.key_id, client_id=client(request, actor),
+        )
+
+    @app.post("/api/vocabulary/terms/{term_id}/deprecate")
+    def deprecate_vocabulary_term(
+        term_id: str, request: Request, actor: Principal = Depends(require_manage_vocabulary)
+    ):
+        payload = body(request)
+        return service.store.deprecate_term(
+            term_id, reason=str(payload.get("reason") or "Deprecated via REST"),
+            actor_id=actor.key_id, client_id=client(request, actor),
+        )
+
+    @app.post("/api/vocabulary/terms/{term_id}/merge")
+    def merge_vocabulary_term(
+        term_id: str, request: Request, actor: Principal = Depends(require_manage_vocabulary)
+    ):
+        payload = body(request)
+        return service.store.merge_term(
+            term_id, str(payload.get("target_term_id") or payload.get("target") or ""),
+            reason=str(payload.get("reason") or "Merged via REST"),
+            actor_id=actor.key_id, client_id=client(request, actor),
+        )
+
     @app.put("/api/memories/{memory_id}")
     def update_memory(
         memory_id: str,
         request: Request,
-        actor: Principal = Depends(require_admin),
+        actor: Principal = Depends(require_manage_memory),
     ):
         payload = body(request)
         return service.store.update_memory(
@@ -348,14 +519,30 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def restore_memory(
         memory_id: str,
         request: Request,
-        actor: Principal = Depends(require_admin),
+        actor: Principal = Depends(require_manage_memory),
     ):
         payload = body(request)
         version = int(payload.get("version", 0))
         return service.store.restore_version(memory_id, version, actor.key_id, client(request, actor))
 
+    @app.post("/api/memories/{memory_id}/reclassify")
+    def reclassify_memory(
+        memory_id: str,
+        request: Request,
+        actor: Principal = Depends(require_manage_memory),
+    ):
+        payload = body(request)
+        return service.store.reclassify_memory(
+            memory_id,
+            entity=payload.get("entity"), category=payload.get("category"), key=payload.get("key"),
+            domain=payload.get("domain"), memory_type=payload.get("type"),
+            reason=str(payload.get("reason") or "Administrative reclassify"),
+            actor_id=actor.key_id, client_id=client(request, actor),
+            auto_register_terms=actor.has("manage_vocabulary"),
+        )
+
     @app.post("/api/memories/merge")
-    def merge_memory(request: Request, actor: Principal = Depends(require_admin)):
+    def merge_memory(request: Request, actor: Principal = Depends(require_manage_memory)):
         payload = body(request)
         return service.merge(
             str(payload.get("primary_id") or ""), str(payload.get("duplicate_id") or ""),
@@ -367,7 +554,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def archive_memory(
         memory_id: str,
         request: Request,
-        actor: Principal = Depends(require_admin),
+        actor: Principal = Depends(require_manage_memory),
     ):
         payload = body(request)
         return service.archive(
@@ -397,7 +584,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def resolve_conflict(
         conflict_id: str,
         request: Request,
-        actor: Principal = Depends(require_admin),
+        actor: Principal = Depends(require_manage_memory),
     ):
         payload = body(request)
         return service.store.resolve_conflict(
@@ -412,7 +599,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         hard: bool = False,
         purge_sources: bool = False,
         reason: str = "",
-        actor: Principal = Depends(require_admin),
+        actor: Principal = Depends(require_manage_memory),
     ):
         return service.store.delete_memory(
             memory_id, hard=hard, purge_sources=purge_sources, reason=reason,
@@ -420,7 +607,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
 
     @app.post("/api/memories/batch")
-    def batch_update_memories(request: Request, actor: Principal = Depends(require_admin)):
+    def batch_update_memories(request: Request, actor: Principal = Depends(require_manage_memory)):
         payload = body(request)
         ids = payload.get("memory_ids") or payload.get("ids") or []
         if not isinstance(ids, list):
@@ -511,7 +698,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def protocol(_actor: Principal = Depends(require_read)):
         return {
             "system": SYSTEM_NAME, "version": __version__, "protocol_version": MEMORY_PROTOCOL_VERSION,
-            "tools": service.bootstrap("protocol-inspection")["tools"],
+            "tools": service.bootstrap("protocol-inspection", compact_limit=1)["tools"],
         }
 
     @app.get("/mcp")

@@ -6,7 +6,7 @@
 - Python 依赖：`fastapi`、`uvicorn`、`pydantic`、`cryptography`、`httpx`（见 `requirements.txt`）
 - 不需要 Docker、WSL、Postgres、Ollama 或任何本地大模型
 - 安装依赖：`python -m pip install -r requirements.txt`
-- 项目根目录：`D:\P-Memory`（以下命令均在该目录执行）
+- 项目根目录：`D:\perca\pmemory`（以下命令均在该目录执行）
 
 ## 2. 目录与文件
 
@@ -145,3 +145,13 @@ python scripts\verify-e2e.py
 迁移/升级前：停止服务 → 执行备份 → 保留 `.secrets/`（含 `issued-keys.json` 与 `backup.key`）副本 → 升级代码/依赖 → 启动服务 → 检查 `/healthz`、`/api/health` 的 `status`/`fts5` → 需要时 `python -m pmemory.cli reindex`。
 
 不要用网盘或 Syncthing 同步正在使用的 `data/pmemory.sqlite3`；远程设备应通过 HTTPS API/MCP 访问同一主服务。
+
+## 8. v0.2.0 升级与客户端接入
+
+- 升级顺序：代码仓库测试通过 → 备份当前生产库（`scripts\backup.ps1` 或管理台“创建加密备份”）→ 同步代码/静态文件/文档 → 重启服务（`scripts\stop-server.ps1`、`scripts\start-server.ps1`）→ 检查 `/healthz`、`/api/health`（`schema_version=2`、`fts5=ok`、`vocabulary_version`）→ 运行 `python scripts\verify-client.py --client <name>` 做只读接入验收。
+- 旧库启动自动迁移：`memories` 增加 `domain` 列；新建词表表；现有记忆的 `entity/key/tags` 自动回填为 `general` 域的 ACTIVE 词条，不改变原记忆内容/来源/版本。
+- 新客户端接入：签发独立 Key（`python -m pmemory.cli key issue --label <client> --client-id <client> --scopes <...>`），保存到 `.secrets\client-keys.txt`；为客户端全局规则文件安装托管块：`python scripts\install-client-instructions.py --client codex`（或 `--target <AGENTS.md/CLAUDE.md>`，`--dry-run` 预览）。脚本从 bootstrap 拉取 `global_instructions` 正文写入托管块（开局即有全局内容），并提示新会话先调用 `memory_bootstrap`；后者默认包含 `global_instructions`、`compact_index`、`permissions`、`vocabulary`、`instruction_docs`。
+- 权限选择：只读→`read`；写候选+提议词条→`write_candidate`；需要纠错→加 `manage_memory`；需要自动登记业务词/建业务域/审核→加 `manage_vocabulary`；`admin` 仅用于密钥/备份/索引等完全管理。
+- 运行规范统一存放在 DB 指令文档库：`global-memory`、`client-onboarding`、`vocabulary-guide`、`memory-migration`、`correction-guide`；用 `python -m pmemory.cli instruction list|show|set` 或管理台“指令文档”维护，`GET /api/instructions/{doc_key}` / MCP `memory_get_instruction` 读取。仓库只保留开发/部署/运维文档，不再保留重复的客户端规范长文档。
+- 管理台新增“词表与归类（Vocabulary）”与“指令文档（记忆库自动下发）”面板：查看/审核/改名/合并/弃用词条、新建业务域、提议新词、重新归类记忆，以及编辑 DB 托管规范模板。
+- 部署后仍须遵守：先代码仓库测试成功再部署生产；生产数据变更前先备份；不向生产库写入合成测试数据。

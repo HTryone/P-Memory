@@ -155,7 +155,27 @@ def main() -> int:
             check(health["status"] == "healthy" and health["fts5"] == "ok", "health and FTS5")
             check(health["stats"]["memory_count"] == 0, "clean production-like database")
             bootstrap = client.get("/api/bootstrap").json()
-            check(len(bootstrap["tools"]) == 14 and bootstrap["system"] == "P-Memory", "bootstrap protocol")
+            check(len(bootstrap["tools"]) == 19 and bootstrap["system"] == "P-Memory", "bootstrap protocol")
+            check(
+                bool(bootstrap["onboarding"]["first_connect_checklist"])
+                and bool(bootstrap["onboarding"]["workflows"]["write_memory"])
+                and bool(bootstrap["onboarding"]["examples"]["memory_add_candidate"]),
+                "bootstrap self-onboarding payload",
+            )
+            check(
+                isinstance(bootstrap["compact_index"], list)
+                and bootstrap["compact_index_count"] == 0
+                and bootstrap["compact_index_limit"] == 100
+                and "memory_bootstrap" in bootstrap["global_instructions"]["text"]
+                and {"global-memory", "client-onboarding"}
+                <= {doc["doc_key"] for doc in bootstrap["instruction_docs"]},
+                "bootstrap default-loads global memory and instructions",
+            )
+            check(
+                bootstrap["vocabulary"]["default_domain"] == "general"
+                and any(term["canonical_name"] == "user" for term in bootstrap["vocabulary"]["terms"]),
+                "bootstrap vocabulary",
+            )
             dashboard = client.get("/")
             check(dashboard.status_code == 200 and "P-Memory 管理台" in dashboard.text, "admin dashboard")
             unauthorized = client.get("/api/health", headers={"X-API-Key": ""})
@@ -173,6 +193,12 @@ def main() -> int:
             }).json()
             device_id = candidate["memory_id"]
             check(candidate["candidate_status"] == "CREATED" and len(candidate["source_ids"]) == 2, "candidate created with sources")
+            boot_with_memory = client.get("/api/bootstrap").json()
+            check(
+                boot_with_memory["compact_index_count"] >= 1
+                and any(item["memory_id"] == device_id for item in boot_with_memory["compact_index"]),
+                "bootstrap compact_index includes active memory by default",
+            )
             search = client.post("/api/search", json={"query": "红米平板设备"}).json()
             check(search["count"] >= 1 and search["results"][0]["memory_id"] == device_id, "Chinese keyword search")
             detail = client.get(f"/api/memories/{device_id}/detail").json()
@@ -207,6 +233,69 @@ def main() -> int:
             restored_city = client.get(f"/api/memories/{city_id}").json()
             check(restore_result["restored_database_sha256"] == backup["database_sha256"] and restored_city["value"] == "北京市", "backup restore")
 
+            onboarding_doc = client.get("/api/instructions/client-onboarding").json()
+            check(
+                onboarding_doc["doc_key"] == "client-onboarding" and "memory_bootstrap" in onboarding_doc["text"],
+                "DB-hosted instruction document",
+            )
+            global_template = client.get("/api/instructions/global-memory").json()["template"]
+            marker = "<!-- e2e-global-update -->"
+            updated_global = client.put("/api/instructions/global-memory", json={
+                "content": global_template + "\n" + marker,
+                "reason": "e2e instruction update",
+            }).json()
+            check(updated_global["version"] == 2 and updated_global["changed"] is True, "update DB-hosted global instructions")
+            boot_updated = client.get("/api/bootstrap").json()
+            check(
+                marker in boot_updated["global_instructions"]["text"]
+                and boot_updated["global_instructions"]["version"] == 2,
+                "bootstrap reflects updated DB instructions",
+            )
+            doc_history = client.get("/api/instructions/global-memory/history").json()
+            check([item["version"] for item in doc_history["versions"]] == [2, 1], "instruction version history")
+            install_env = os.environ.copy()
+            install_env["PMEMORY_URL"] = base
+            install_env["PMEMORY_API_KEY"] = admin_key
+            target_file = temporary / "client-global" / "AGENTS.md"
+            dry = subprocess.run(
+                [
+                    sys.executable, str(ROOT / "scripts" / "install-client-instructions.py"),
+                    "--target", str(target_file), "--client-id", "e2e-admin", "--dry-run",
+                ],
+                cwd=str(ROOT), env=install_env, capture_output=True, text=True, encoding="utf-8",
+            )
+            check(
+                dry.returncode == 0 and "would be inserted" in dry.stdout and not target_file.exists(),
+                "global instruction installer dry-run",
+            )
+            installed = subprocess.run(
+                [
+                    sys.executable, str(ROOT / "scripts" / "install-client-instructions.py"),
+                    "--target", str(target_file), "--client-id", "e2e-admin",
+                ],
+                cwd=str(ROOT), env=install_env, capture_output=True, text=True, encoding="utf-8",
+            )
+            installed_text = target_file.read_text(encoding="utf-8") if target_file.is_file() else ""
+            check(
+                installed.returncode == 0
+                and "<!-- P-MEMORY:GLOBAL:START -->" in installed_text
+                and "P-Memory 全局长期记忆" in installed_text
+                and marker in installed_text
+                and "memory_bootstrap" in installed_text,
+                "global instruction installer embeds DB content",
+            )
+            again_install = subprocess.run(
+                [
+                    sys.executable, str(ROOT / "scripts" / "install-client-instructions.py"),
+                    "--target", str(target_file), "--client-id", "e2e-admin",
+                ],
+                cwd=str(ROOT), env=install_env, capture_output=True, text=True, encoding="utf-8",
+            )
+            check(
+                again_install.returncode == 0 and "unchanged" in again_install.stdout,
+                "global instruction installer is idempotent",
+            )
+
             conflict = client.post("/api/conflicts", json={
                 "memory_id": city_id, "proposed_value": "苏州市", "reason": "E2E 冲突",
             }).json()
@@ -233,7 +322,13 @@ def main() -> int:
         initialized = client_a.rpc("initialize", {"protocolVersion": "2025-06-18", "clientInfo": {"name": "e2e-a", "version": "1.0"}})
         check(initialized["result"]["serverInfo"]["name"] == "pmemory", "MCP stdio initialize")
         tools = client_a.rpc("tools/list")
-        check(len(tools["result"]["tools"]) == 14, "MCP tools/list")
+        check(len(tools["result"]["tools"]) == 19, "MCP tools/list")
+        instruction_error, instruction_doc = client_a.tool("memory_get_instruction", {"doc_key": "client-onboarding"})
+        check(
+            not instruction_error and instruction_doc["doc_key"] == "client-onboarding"
+            and "memory_bootstrap" in instruction_doc["text"],
+            "MCP reads DB-hosted instruction document",
+        )
         error_a, registered_a = client_a.tool("memory_register_client", {
             "client_id": "e2e-ai-a", "client_version": "1.0", "capabilities": ["tools"],
         })
@@ -241,12 +336,40 @@ def main() -> int:
             "client_id": "e2e-ai-b", "client_version": "2.0", "capabilities": ["tools"],
         })
         check(not error_a and not error_b and registered_a["registered"] and registered_b["registered"], "MCP client registration")
-        error_add, added = client_a.tool("memory_add_candidate", {
+        error_missing, missing = client_a.tool("memory_add_candidate", {
             "entity": "user", "category": "PREFERENCES", "key": "favorite_editor",
             "value": "VS Code 编辑器", "type": "PREFERENCE", "confidence": 1.0,
             "detail": {"reason": "用户明确偏好"}, "tags": ["工具"], "reason": "MCP 客户端 A 提交",
         })
+        check(
+            error_missing and missing["error"]["code"] == "VOCABULARY_TERM_REQUIRED",
+            "candidate requires ACTIVE vocabulary term",
+        )
+        error_proposal, proposal = client_a.tool("memory_propose_term", {
+            "domain": "general", "dimension": "key", "category": "PREFERENCES",
+            "canonical_name": "favorite_editor", "definition": "Preferred code editor",
+            "aliases": ["preferred_editor"], "value_format": "text",
+            "examples": ["VS Code", "Neovim"], "reason": "MCP client A proposes a reusable preference key",
+        })
+        check(
+            not error_proposal and proposal["status"] == "PENDING",
+            "non-manager vocabulary proposal is pending",
+        )
+        with httpx.Client(base_url=base, timeout=15.0, headers=admin_headers) as review_client:
+            approved = review_client.post(
+                f"/api/vocabulary/terms/{proposal['term_id']}/approve", json={"reason": "e2e approval"}
+            )
+            check(
+                approved.status_code == 200 and approved.json()["status"] == "ACTIVE",
+                "admin approves vocabulary term",
+            )
+        error_add, added = client_a.tool("memory_add_candidate", {
+            "entity": "user", "category": "PREFERENCES", "key": "preferred_editor",
+            "value": "VS Code 编辑器", "type": "PREFERENCE", "confidence": 1.0,
+            "detail": {"reason": "用户明确偏好"}, "tags": ["工具"], "reason": "MCP 客户端 A 提交",
+        })
         check(not error_add and added["candidate_status"] == "CREATED", "MCP client A writes candidate")
+        check(added["key"] == "favorite_editor", "vocabulary alias resolves to canonical term")
         error_search, found = client_b.tool("memory_search", {"query": "VS Code 编辑器"})
         check(not error_search and found["count"] >= 1 and found["results"][0]["memory_id"] == added["memory_id"], "MCP client B reads shared memory")
         error_detail, shared_detail = client_b.tool("memory_get_detail", {"memory_id": added["memory_id"]})
@@ -271,6 +394,18 @@ def main() -> int:
             check(search_after["count"] >= 1, "search after restart")
             health_after = client.get("/api/health").json()
             check(health_after["status"] == "healthy" and health_after["fts5"] == "ok", "health after restart")
+            boot_after = client.get("/api/bootstrap").json()
+            check(
+                boot_after["schema_version"] == "2"
+                and any(term["canonical_name"] == "favorite_editor" for term in boot_after["vocabulary"]["terms"]),
+                "vocabulary persisted after restart",
+            )
+            check(
+                boot_after["global_instructions"]["version"] == 2
+                and marker in boot_after["global_instructions"]["text"]
+                and any(item["memory_id"] == device_id for item in boot_after["compact_index"]),
+                "DB-hosted instructions and compact index persisted after restart",
+            )
             clients_list = client.get("/api/clients").json()
             check({"e2e-ai-a", "e2e-ai-b"}.issubset({item["client_id"] for item in clients_list}), "clients recorded")
 

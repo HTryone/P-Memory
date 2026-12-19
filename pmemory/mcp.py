@@ -4,8 +4,10 @@ from typing import Any, Callable
 
 from pmemory import MEMORY_PROTOCOL_VERSION, __version__, SYSTEM_NAME
 from pmemory.errors import AppError
+from pmemory.instructions import GLOBAL_MEMORY_INSTRUCTIONS, render_instruction_text
 from pmemory.security import Principal, VALID_SCOPES
-from pmemory.service import READ_RULES, TOOLS
+from pmemory.service import ONBOARDING_INSTRUCTIONS, READ_RULES, TOOLS
+from pmemory.store import DEFAULT_DOMAIN
 
 
 PROTOCOL_VERSION = "2025-06-18"
@@ -41,6 +43,7 @@ def tool_definitions() -> list[dict]:
             "type": "object",
             "properties": {
                 "query": {"type": "string", "minLength": 1},
+                "domain": {"type": "string"},
                 "category": {"type": "string"}, "type": {"type": "string"},
                 "status": {"type": "string"}, "entity": {"type": "string"}, "tag": {"type": "string"},
                 "valid_from": {"type": "string"}, "valid_until": {"type": "string"},
@@ -61,6 +64,7 @@ def tool_definitions() -> list[dict]:
         "memory_add_candidate": {
             "type": "object",
             "properties": {
+                "domain": {"type": "string"},
                 "entity": {"type": "string"}, "category": {"type": "string"}, "key": {"type": "string"},
                 "value": {"type": "string"}, "type": {"type": "string"}, "detail": {"type": "object"},
                 "source_ids": {"type": "array", "items": {"type": "string"}},
@@ -95,6 +99,15 @@ def tool_definitions() -> list[dict]:
             "properties": {"memory_id": {"type": "string"}, "version": {"type": "integer"}},
             "required": ["memory_id", "version"],
         },
+        "memory_reclassify": {
+            "type": "object",
+            "properties": {
+                "memory_id": {"type": "string"}, "domain": {"type": "string"},
+                "entity": {"type": "string"}, "category": {"type": "string"}, "key": {"type": "string"},
+                "type": {"type": "string"}, "reason": {"type": "string"},
+            },
+            "required": ["memory_id", "reason"],
+        },
         "memory_history": {
             "type": "object", "properties": {"memory_id": {"type": "string"}}, "required": ["memory_id"],
         },
@@ -102,10 +115,58 @@ def tool_definitions() -> list[dict]:
             "type": "object",
             "properties": {
                 "limit": {"type": "integer", "minimum": 1, "maximum": 200},
+                "domain": {"type": "string"},
                 "category": {"type": "string"}, "tag": {"type": "string"},
             },
         },
+        "memory_get_instruction": {
+            "type": "object",
+            "properties": {"doc_key": {"type": "string"}},
+            "required": ["doc_key"],
+        },
         "memory_health": {"type": "object", "properties": {}, "additionalProperties": False},
+        "memory_propose_term": {
+            "type": "object",
+            "properties": {
+                "domain": {"type": "string"},
+                "domain_name": {"type": "string"},
+                "domain_description": {"type": "string"},
+                "dimension": {"type": "string", "enum": ["entity", "key", "tag"]},
+                "category": {"type": "string"},
+                "canonical_name": {"type": "string"},
+                "definition": {"type": "string"},
+                "aliases": {"type": "array", "items": {"type": "string"}},
+                "value_format": {"type": "string", "enum": ["text", "number", "integer", "boolean", "date", "datetime", "enum", "json"]},
+                "enum_values": {"type": "array", "items": {"type": "string"}},
+                "examples": {"type": "array", "items": {"type": "string"}},
+                "reason": {"type": "string"},
+            },
+            "required": ["dimension", "canonical_name"],
+        },
+        "memory_list_vocabulary": {
+            "type": "object",
+            "properties": {
+                "domain": {"type": "string"}, "dimension": {"type": "string"},
+                "category": {"type": "string"}, "status": {"type": "string"},
+            },
+        },
+        "memory_review_term": {
+            "type": "object",
+            "properties": {
+                "term_id": {"type": "string"},
+                "action": {"type": "string", "enum": ["approve", "reject", "update", "deprecate", "merge"]},
+                "reason": {"type": "string"},
+                "new_name": {"type": "string"},
+                "target_term_id": {"type": "string"},
+                "definition": {"type": "string"},
+                "aliases": {"type": "array", "items": {"type": "string"}},
+                "category": {"type": "string"},
+                "value_format": {"type": "string"},
+                "enum_values": {"type": "array", "items": {"type": "string"}},
+                "examples": {"type": "array", "items": {"type": "string"}},
+            },
+            "required": ["term_id", "action"],
+        },
     }
     tools = []
     for tool in TOOLS:
@@ -115,9 +176,9 @@ def tool_definitions() -> list[dict]:
             "description": tool["description"] + f" Permission: {tool['permission']}.",
             "inputSchema": schemas[name],
             "annotations": {
-                "readOnlyHint": tool["permission"] == "READ",
+                "readOnlyHint": tool["permission"] == "read",
                 "destructiveHint": False,
-                "idempotentHint": tool["permission"] == "READ",
+                "idempotentHint": tool["permission"] == "read",
                 "openWorldHint": False,
             },
         })
@@ -148,10 +209,7 @@ def call_tool(
     definition = next((item for item in TOOLS if item["name"] == name), None)
     if definition is None:
         raise AppError("UNKNOWN_TOOL", f"Unknown tool: {name}", 404)
-    required_scope = (
-        "write_candidate" if definition["permission"] == "WRITE_CANDIDATE"
-        else str(definition["permission"]).lower()
-    )
+    required_scope = str(definition["permission"]).lower()
     actor = _principal(headers, service, required_scope)
     if rate_limit is not None:
         rate_limit(required_scope, actor.key_id)
@@ -159,7 +217,7 @@ def call_tool(
     store = service.store
 
     if name == "memory_bootstrap":
-        return service.bootstrap(client_id)
+        return service.bootstrap(client_id, actor)
     if name == "memory_register_client":
         return store.register_client(
             client_id=str(arguments.get("client_id") or client_id),
@@ -169,6 +227,7 @@ def call_tool(
     if name == "memory_search":
         return store.search_memories(
             str(arguments.get("query") or ""),
+            domain=arguments.get("domain"),
             category=arguments.get("category"), memory_type=arguments.get("type"),
             status=arguments.get("status", "ACTIVE"), entity=arguments.get("entity"),
             tag=arguments.get("tag"), valid_from=arguments.get("valid_from"),
@@ -183,6 +242,7 @@ def call_tool(
         return store.get_source(str(arguments.get("source_id") or ""))
     if name == "memory_add_candidate":
         return store.add_candidate(
+            domain=str(arguments.get("domain") or DEFAULT_DOMAIN),
             entity=str(arguments.get("entity") or ""), category=str(arguments.get("category") or ""),
             key=str(arguments.get("key") or ""), value=str(arguments.get("value") or ""),
             memory_type=str(arguments.get("type") or "INFERENCE"), detail=dict(arguments.get("detail") or {}),
@@ -190,6 +250,7 @@ def call_tool(
             confidence=float(arguments.get("confidence", 0.7)),
             reason=str(arguments.get("reason") or "Candidate submitted through MCP"),
             actor_id=actor.key_id, client_id=client_id,
+            auto_register_terms=actor.has("manage_vocabulary"),
         )
     if name == "memory_update":
         return store.update_memory(
@@ -212,15 +273,76 @@ def call_tool(
         return store.restore_version(
             str(arguments.get("memory_id") or ""), int(arguments.get("version", 0)), actor.key_id, client_id
         )
+    if name == "memory_reclassify":
+        return store.reclassify_memory(
+            str(arguments.get("memory_id") or ""),
+            entity=arguments.get("entity"), category=arguments.get("category"),
+            key=arguments.get("key"), domain=arguments.get("domain"),
+            memory_type=arguments.get("type"), reason=str(arguments.get("reason") or "MCP reclassify"),
+            actor_id=actor.key_id, client_id=client_id,
+            auto_register_terms=actor.has("manage_vocabulary"),
+        )
     if name == "memory_history":
         return store.history(str(arguments.get("memory_id") or ""))
     if name == "memory_get_recent":
         return store.list_memories(
-            status="ACTIVE", limit=min(int(arguments.get("limit", 20)), 200), category=arguments.get("category"),
+            status="ACTIVE", limit=min(int(arguments.get("limit", 100)), 200),
+            domain=arguments.get("domain"), category=arguments.get("category"),
             tag=arguments.get("tag"), detail=False,
         )
+    if name == "memory_get_instruction":
+        return service.get_instruction(str(arguments.get("doc_key") or "global-memory"), client_id)
     if name == "memory_health":
         return store.health()
+    if name == "memory_propose_term":
+        return store.propose_term(
+            domain=arguments.get("domain") or DEFAULT_DOMAIN,
+            dimension=str(arguments.get("dimension") or ""),
+            canonical_name=str(arguments.get("canonical_name") or ""),
+            category=arguments.get("category"),
+            definition=str(arguments.get("definition") or ""),
+            aliases=list(arguments.get("aliases") or []),
+            value_format=str(arguments.get("value_format") or "text"),
+            enum_values=list(arguments.get("enum_values") or []),
+            examples=list(arguments.get("examples") or []),
+            reason=str(arguments.get("reason") or "MCP vocabulary proposal"),
+            domain_name=arguments.get("domain_name"),
+            domain_description=str(arguments.get("domain_description") or ""),
+            auto_approve=actor.has("manage_vocabulary"),
+            actor_id=actor.key_id, client_id=client_id,
+        )
+    if name == "memory_list_vocabulary":
+        return store.list_vocabulary(
+            domain=arguments.get("domain"), dimension=arguments.get("dimension"),
+            status=str(arguments.get("status") or "ACTIVE"), category=arguments.get("category"),
+        )
+    if name == "memory_review_term":
+        term_id = str(arguments.get("term_id") or "")
+        action = str(arguments.get("action") or "").strip().lower()
+        reason = str(arguments.get("reason") or "")
+        if action == "approve":
+            return store.approve_term(term_id, actor_id=actor.key_id, client_id=client_id, reason=reason)
+        if action == "reject":
+            return store.reject_term(term_id, actor_id=actor.key_id, client_id=client_id, reason=reason)
+        if action == "deprecate":
+            return store.deprecate_term(term_id, reason=reason, actor_id=actor.key_id, client_id=client_id)
+        if action == "merge":
+            return store.merge_term(
+                term_id, str(arguments.get("target_term_id") or ""), reason=reason,
+                actor_id=actor.key_id, client_id=client_id,
+            )
+        if action == "update":
+            changes: dict[str, Any] = {}
+            for key in ("definition", "aliases", "category", "value_format", "enum_values", "examples"):
+                if arguments.get(key) is not None:
+                    changes[key] = arguments[key]
+            if arguments.get("new_name") is not None:
+                changes["canonical_name"] = arguments["new_name"]
+            return store.update_term(
+                term_id, changes=changes, reason=reason or "MCP term update",
+                actor_id=actor.key_id, client_id=client_id,
+            )
+        raise AppError("VALIDATION_ERROR", "action must be approve, reject, update, deprecate or merge.", 422)
     raise AppError("UNKNOWN_TOOL", f"Unimplemented tool: {name}", 500)
 
 
@@ -246,7 +368,10 @@ def handle_message(
                 "protocolVersion": selected,
                 "capabilities": {"tools": {"listChanged": False}},
                 "serverInfo": {"name": "pmemory", "version": __version__, "title": SYSTEM_NAME},
-                "instructions": " ".join(READ_RULES),
+                "instructions": (
+                    render_instruction_text(GLOBAL_MEMORY_INSTRUCTIONS, "any")
+                    + "\n\n" + ONBOARDING_INSTRUCTIONS + " " + " ".join(READ_RULES)
+                ),
             },
         }
     if method == "ping":

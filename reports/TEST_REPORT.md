@@ -1,115 +1,61 @@
-# P-Memory 实际功能测试报告
+# P-Memory 测试报告（v0.2.0）
 
-测试日期：2026-12-19（Windows 本机时间）
+测试日期：2026-12-19（Windows 本机）
 
-## 1. 测试环境
+## 环境
 
 | 项目 | 实际值 |
 | --- | --- |
-| 操作系统 | Windows-11-10.0.26200-SP0 |
-| Python | 3.14.3 |
-| SQLite | 3.50.4（FTS5 可用） |
-| FastAPI | 0.141.1 |
-| Uvicorn | 0.52.4 |
-| Pydantic | 2.13.4 |
-| cryptography | 47.0.0 |
-| httpx | 0.28.1 |
-| 服务版本 | P-Memory `0.1.0`，schema `1`，MCP protocol `2025-06-18` |
-| 外部依赖 | 无 Ollama、无本地 LLM、无 Docker、无 WSL、无 Postgres |
+| 服务版本 | P-Memory `0.2.0`，数据库 schema `2`，协议 `1.1`，MCP `2025-06-18` |
+| Python / SQLite | Python 3.14，SQLite 3.50+（FTS5 可用） |
+| 运行方式 | Windows 本机独立进程，无 Docker / WSL / 本地 LLM / 向量库 |
+| 测试隔离 | 自动化与 E2E 均使用临时数据目录，未向生产库写入测试记忆 |
 
-## 2. 阶段一：Mem0 审计
+## 自动化测试（隔离临时数据库）
 
-基于官方 `v2.2.1` 源码快照（tag commit `94c3fe9f238f3dbf29c9ce98643bd71eb13077cd`，审计时 `main` 为 `01e71093f862b7a76d83384433f7be3a955da06e`），静态检查了 `pyproject.toml`、`LICENSE`、`server/`、`docker-compose.yaml`、`mem0/memory/main.py`、`integrations/` 等。结论：Apache-2.0；官方自托管栈为 Docker Compose + Postgres pgvector + Dashboard + 云端 LLM/embedder Key；具备 API Key/用户、Dashboard、请求日志与历史事件，但缺少本项目要求的中文 FTS、类型分层、不可变来源归档、冲突/合并/回滚、读写 scope 与 AI 客户端 bootstrap 协议。未安装或运行 Mem0，未使用任何真实个人数据。完整分析见 `docs/MEM0-AUDIT.md`。
+命令：`python scripts\run-tests.py`
 
-## 3. 自动化测试（隔离临时数据库）
-
-命令：
-
-```powershell
-python scripts\run-tests.py
-```
-
-实际结果：**TOTAL 6 PASSED 6 FAILED 0（约 4.1 秒）**
+实际结果：**TOTAL 9 PASSED 9 FAILED 0**（约 6 秒）
 
 | 测试用例 | 覆盖内容 | 结果 |
 | --- | --- | --- |
-| `test_direct_store_and_fts` | 来源归档与 SHA-256、新增记忆、中英文检索、更新、版本历史、恢复版本、FTS5 健康检查 | PASS |
-| `test_http_auth_search_backup_restore` | 鉴权 401/403、scope 隔离、bootstrap 14 工具、中文检索、详情/来源、更新与历史、冲突、MCP HTTP initialize/tools/list/tools/call、加密备份校验、在线恢复 | PASS |
-| `test_candidate_dedupe_conflict_and_resolution` | 候选创建、提供的 source_ids 归档关联、相同事实重复提交自动合并来源/标签/detail（`MERGE_SOURCE`，版本 1→2）、不同事实创建冲突且不覆盖、reject 不改记忆、accept 应用提议值/详情/来源（版本 3，事件 `CONFLICT_ACCEPT`）、低置信度 FACT 降级为 INFERENCE | PASS |
-| `test_merge_delete_batch_and_reindex` | 合并主/副记忆并合并来源和快照、归档、恢复历史版本、逻辑删除、批量修改 200 原子项/缺失项错误统计、FTS5 rebuild 后检索、彻底删除记忆并清理未引用来源（记忆/来源 404、检索不再命中） | PASS |
-| `test_rate_limit_and_request_validation` | 非法 JSON 返回 422 而非 500、读限流第 3 次 429 + `Retry-After`、认证失败限流、MCP 非法 JSON 返回 JSON-RPC `-32700`/HTTP 400 | PASS |
-| `test_mcp_stdio_two_clients_and_permissions` | 真实 `python -m pmemory.mcp_stdio` 子进程：initialize/tools/list(14)、注册两个客户端、客户端 A 写候选、客户端 B 用中文检索到同一记忆并读取精简值、只读 Key 写入被拒 403/FORBIDDEN、客户端列表含两个注册客户端、撤销 Key 后调用返回 UNAUTHORIZED | PASS |
+| `test_direct_store_and_fts` | 来源 SHA-256、新增、中英文检索、更新、版本、恢复、FTS5 健康 | PASS |
+| `test_http_auth_search_backup_restore` | 鉴权/403、bootstrap 默认加载、检索、冲突、MCP HTTP、加密备份校验与在线恢复 | PASS |
+| `test_candidate_dedupe_conflict_and_resolution` | 候选创建、重复合并、冲突创建与 accept/reject、低置信度 FACT 降级 | PASS |
+| `test_merge_delete_batch_and_reindex` | 合并、归档、恢复、逻辑删除、批量修改、FTS rebuild、彻底删除与来源清理 | PASS |
+| `test_rate_limit_and_request_validation` | 非法 JSON 422、读写限流、认证失败限流、MCP 解析错误 | PASS |
+| `test_mcp_stdio_two_clients_and_permissions` | 真实 `mcp_stdio` 子进程、19 工具、双客户端共享、`memory_get_instruction`、只读拒绝、Key 撤销 | PASS |
+| `test_vocabulary_lifecycle_and_reclassify` | 词表提议/审批/别名解析、类别校验、枚举校验、改名/合并/弃用、自动建业务域、记忆重新归类 | PASS |
+| `test_granular_scopes_http` | `read/write_candidate/propose_term/manage_memory/manage_vocabulary/admin` 细粒度权限矩阵 | PASS |
+| `test_db_instructions_and_default_loading` | bootstrap 默认 `compact_index` + `global_instructions` + `instruction_docs`；指令文档 REST 读写/403/版本历史/占位符渲染/重启持久化 | PASS |
 
-## 4. 真实进程端到端验证（隔离目录 + 随机端口 + 重启）
+## 真实进程 E2E（隔离目录 + 随机端口 + 重启）
 
-命令：
+命令：`python scripts\verify-e2e.py`
 
-```powershell
-python scripts\verify-e2e.py
-```
+实际结果：**全部检查 PASS，E2E PASS**（退出码 0）。覆盖：
 
-该脚本用随机空闲端口启动真实 `python -m pmemory.server` 子进程，使用临时 `data/backups/logs/.secrets`，不触碰生产数据库。实际结果 **29 项全部 PASS，E2E PASS**：
+- `/healthz`、`/api/health` FTS5、管理台页面、未授权拒绝。
+- bootstrap 默认下发 `compact_index`、`global_instructions`、5 个内置指令文档、词表与权限。
+- 候选写入后重新 bootstrap 即可在 `compact_index` 看到 ACTIVE 记忆。
+- DB 指令文档读取、admin 更新、bootstrap 实时反映、版本历史、重启后持久化。
+- 全局规则安装脚本：`--dry-run` 不写文件；实际安装把 DB 的 `global_instructions` 正文写入托管块；重复运行幂等。
+- 中文检索、详情/来源、更新/恢复版本、冲突裁决、索引重建与检索。
+- 加密备份校验、在线恢复、恢复后数据一致。
+- MCP stdio 初始化、19 工具、读 DB 指令文档、双客户端共享、词表提议/审批/别名解析、只读拒绝、Key 撤销。
+- 服务重启后记忆、词表、指令文档与 compact index 均保持一致。
 
-1. health 与 FTS5 `ok`
-2. 初始隔离数据库为空
-3. bootstrap 返回 `P-Memory` 与 14 个工具
-4. 管理台 `GET /` 返回 200 且包含“P-Memory 管理台”
-5. 无 Key 访问 `/api/health` 返回 401
-6. 候选创建成功并关联调用方来源 + 内部候选来源（2 个 source）
-7. 中文关键词“红米平板设备”检索命中正确记忆
-8. `memory_get_detail` 展开完整结构化 detail
-9. 来源归档可读取原始中文内容
-10. 更新生成版本 2
-11. 恢复历史版本 2 生成版本 4，值正确回滚
-12. history 版本序列 `[1,2,3,4]`
-13. 加密备份校验 `valid=true`、SQLite `integrity=ok`
-14. 备份后修改为“杭州市”，在线恢复后回到备份时点“北京市”，返回数据库 SHA-256 与备份一致
-15. 冲突 accept 后记忆值更新为“苏州市”
-16. FTS 重建后 `fts5=ok`，搜索“苏州城市”命中
-17. MCP stdio `initialize` 返回 `pmemory`
-18. `tools/list` 返回 14 个工具
-19. 两个 MCP 客户端分别注册成功
-20. MCP 客户端 A 提交候选（`CREATED`）
-21. MCP 客户端 B 用中文“VS Code 编辑器”检索到 A 写入的同一记忆
-22. MCP 客户端 B 展开 detail 读取到“用户明确偏好”
-23. 只读 Key 调用 `memory_add_candidate` 返回 `isError=true`、`FORBIDDEN`
-24. HTTP 撤销 Key 返回 200
-25. 被撤销 Key 再调用 MCP 返回 `UNAUTHORIZED`
-26. 终止并重新启动真实服务进程后，记忆值与版本 4 保留
-27. 重启后中文搜索“红米平板”仍命中
-28. 重启后 `/api/health` 为 `healthy` 且 `fts5=ok`
-29. 客户端表中记录了 `e2e-ai-a`、`e2e-ai-b`
+## 只读客户端验收
 
-## 5. 生产部署实测（`127.0.0.1:8787`，干净数据库）
+部署到 `D:\P-Memory` 后运行：`python D:\P-Memory\scripts\verify-client.py --client generic-ai`
 
-完成合成数据清理与数据库重置后，使用 `scripts\start-server.ps1` 启动生产服务并执行只读/无写入冒烟检查：
+检查 `healthz`、bootstrap（含 `compact_index` 默认加载、`global_instructions`、`instruction_docs`、词表、权限）、`first-read`、`/api/instructions/client-onboarding`、`search`；不写入任何记忆。结果见部署后记录。
 
-- `GET /healthz` → 200，`{"status":"ok","service":"P-Memory","version":"0.1.0"}`
-- `GET /api/health`（admin Key）→ 200，`healthy`，`fts5=ok`，`memories=0`，`sources=0`
-- `GET /api/bootstrap` → 200，`P-Memory 0.1.0`，`tools=14`
-- `GET /` → 200，返回新版“P-Memory 管理台”
-- `GET /api/keys` → 4 个已签发 Key（`local-admin` 全权限；`codex-desktop`、`second-ai` 为读+候选写入；`android-readonly` 只读），全部有效；响应不含 Key 明文/哈希
-- 只读 Key `POST /api/search` → 200，`count=0`（干净库）
-- 只读 Key `POST /api/admin/reindex` → 403 `FORBIDDEN`
-- 只读 Key 通过真实 MCP stdio 调用 `memory_add_candidate` → `isError=true`，`FORBIDDEN`
-- 真实 MCP stdio（`codex-desktop` Key）`initialize` + `tools/list`（14）+ `memory_health` → `healthy`，`memories=0`
-- 管理员 `POST /api/backup` → 生成 `backups/pmemory-2026-12-18T23-24-13-659Z.sqlite3.enc`；`POST /api/backup/verify` → `valid=true`、`integrity=ok`；`GET /api/backups` → `backup_count=1`
-- 最终复查数据库：`memories=0`、`sources=0`、`versions=0`，未留下任何合成记忆
+## 生产部署后只读验收（2026-12-19）
 
-说明：`GET /api/bootstrap` 的冒烟检查会让 `clients` 表出现 `clients` 接入元数据（非用户记忆）；审计日志保留运维访问记录。真实个人记忆仍为 0 条，等待用户首次写入。
-
-## 6. 数据清理与密钥安全
-
-- 已停止旧服务进程，删除旧 `data/`、`backups/`、`logs/`、`run/` 与 `.secrets/issued-keys.json`、`backup.key`，移除 `tests/_tmp_test.py`。
-- 重新执行 `python -m pmemory.cli init --label local-admin` 初始化全新数据库；当前真实记忆数为 0。
-- 重新签发 4 个客户端 Key，明文只写入 `.secrets/client-keys.txt`（`.gitignore` 忽略，ACL 仅本机用户与 Codex 沙箱账户可访问）；未在本文档、日志、公开配置中写入任何明文 Key（已扫描公开/仓库文件，明文 Key 泄漏计数为 0）。
-- 首次生产备份已生成 `.secrets/backup.key`（Fernet 密钥）；请把该文件与 `backups/` 分开离线保存，否则加密备份无法在灾难场景恢复。
-- 生产数据库与密钥文件未被上传到任何外部服务。
-
-## 7. 尚未完成的验收项
-
-- “Windows 与 Android 可以远程访问”：Windows 本机服务已验证；**真实 Android 设备远程访问未实测**（需要配置 TLS/反向代理与 Windows 防火墙，见 `docs/DEPLOYMENT.md`）。
-- “两个不同 AI 能读取同一份记忆”：已在协议层用**两个独立 MCP stdio 客户端进程 + 两个独立 Key/client_id** 完成共享读写验证；尚未连接两个真实第三方 AI 应用账号做 GUI 级验证。
-- “AI 从对话中自动提取”：由接入的 AI 按读取规则在对话中判断并调用 `memory_add_candidate`；服务端不内置云端 LLM 抽取流水线（符合“基础搜索不依赖模型”，但自动提取依赖客户端提示词/工具调用）。
-
-其余验收项（中文检索、精简/详情、来源不丢、版本查看与恢复、无 Ollama 运行、重启持久化、备份恢复、未授权拒绝、Key 撤销、冲突/合并/去重）均已实际验证。
+- `/healthz`：`{"status":"ok","service":"P-Memory","version":"0.2.0"}`。
+- 数据库迁移后：`schema_version=2`；`memories=54`、`sources=107`、`versions=54`、`conflicts=0`、`active_memories=54`，与部署前基线一致；自动回填 `vocab_terms=139`、内置 `instruction_docs=5`。
+- `verify-client.py --client codex-desktop`：全部 PASS；bootstrap `tools=19`、`compact_index=54`、`global_instructions=v1`、`instruction_docs=5`、`vocabulary active_terms=139`。
+- `verify-client.py --client generic-ai`：全部 PASS（管理员 Key 权限字段正常）。
+- 管理台 `/` 已包含“指令文档（记忆库自动下发）”面板。
+- Codex 全局规则 `C:\Users\Htryone\.codex\AGENTS.md` 已写入 `global-memory v1` 托管块（实际全局正文 1718 字符），开局即加载全局内容。

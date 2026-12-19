@@ -18,8 +18,22 @@ from pmemory.timeutil import now_iso
 
 
 TOKEN_PREFIX = "pm_"
-VALID_SCOPES = {"read", "write_candidate", "admin"}
-SCOPE_RANK = {"read": 0, "write_candidate": 1, "admin": 2}
+VALID_SCOPES = {
+    "read",
+    "write_candidate",
+    "propose_term",
+    "manage_memory",
+    "manage_vocabulary",
+    "admin",
+}
+SCOPE_GRANTS: dict[str, set[str]] = {
+    "read": {"read"},
+    "write_candidate": {"write_candidate", "propose_term", "read"},
+    "propose_term": {"propose_term", "read"},
+    "manage_memory": {"manage_memory", "read"},
+    "manage_vocabulary": {"manage_vocabulary", "propose_term", "read"},
+    "admin": set(VALID_SCOPES),
+}
 
 
 def _sha256(value: str | bytes) -> str:
@@ -34,8 +48,14 @@ class Principal:
     label: str
     scopes: tuple[str, ...]
 
+    def effective_scopes(self) -> list[str]:
+        granted: set[str] = set()
+        for scope in self.scopes:
+            granted.update(SCOPE_GRANTS.get(scope, set()))
+        return sorted(granted)
+
     def has(self, scope: str) -> bool:
-        return any(SCOPE_RANK.get(item, -1) >= SCOPE_RANK[scope] for item in self.scopes)
+        return scope in self.effective_scopes()
 
 
 class BackupCipher:

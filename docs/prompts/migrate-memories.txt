@@ -1,0 +1,6 @@
+你要执行「P-Memory 个人长期记忆迁移」：只读取你自己的长期记忆并提交候选，不修改源码、不删除或覆盖已有记忆。
+
+1. 调用 memory_bootstrap，再调用 memory_get_instruction(doc_key="memory-migration")，完整阅读并严格执行其中规范。
+2. 你的客户端名=<CLIENT_ID>；Key 从 D:\P-Memory\.secrets\client-keys.txt 的 `<CLIENT_ID>=` 行读取（绝不打印）。没有 MCP 工具就用 REST GET /api/bootstrap 与 GET /api/instructions/memory-migration（接口见 D:\P-Memory\docs\API-MCP.md）。
+3. 每批 10～20 条，先输出清单表格给我确认，我说“写入”后再写入；禁止写入 API Key、密码、Token、Cookie、私钥、证件号、银行卡等敏感凭据。
+4. 缺词按规范调用 memory_propose_term；遇到冲突/待审不要绕过或重复硬写；每批报告 CREATED/DUPLICATE_MERGED/CONFLICT_CREATED 数量与新 memory_id，不输出整个记忆库或任何 Key。

@@ -141,6 +141,78 @@
       <label>提交原因</label><input id="addReason" placeholder="例如：用户明确要求记住">
       <div class="row"><button id="addBtn">提交候选</button></div>
 
+      <h2>词表与归类（Vocabulary）</h2>
+      <div class="row">
+        <button id="vocabActiveBtn">有效词表</button>
+        <button id="vocabPendingBtn">待审提议</button>
+        <button id="vocabAllBtn">全部词条</button>
+      </div>
+      <label>选择词条</label>
+      <select id="vocabSelect"></select>
+      <label>审核/修改原因</label>
+      <input id="vocabReason" placeholder="例如：业务新增标准词 / 合并同义key">
+      <div class="row">
+        <button id="vocabApproveBtn">通过</button>
+        <button id="vocabRejectBtn" class="warn">驳回</button>
+        <button id="vocabDeprecateBtn" class="warn">弃用</button>
+      </div>
+      <div class="grid2">
+        <div><label>改名新标准名</label><input id="vocabNewName" placeholder="lowercase_snake_case"></div>
+        <div><label>合并到 target_term_id</label><input id="vocabTargetId" placeholder="term_..."></div>
+      </div>
+      <div class="row">
+        <button id="vocabRenameBtn">重命名（旧名保留为别名）</button>
+        <button id="vocabMergeBtn" class="warn">合并到目标词条</button>
+      </div>
+      <h2 style="font-size:15px">新建业务域</h2>
+      <div class="grid2">
+        <div><label>业务域 ID</label><input id="domainId" placeholder="例如：3hub / dsh / business_x"></div>
+        <div><label>业务域名称</label><input id="domainName" placeholder="例如：3Hub"></div>
+      </div>
+      <label>业务域说明</label><input id="domainDescription" placeholder="该业务域包含哪些名词">
+      <div class="row"><button id="createDomainBtn">新建业务域</button></div>
+      <h2 style="font-size:15px">提议新词条</h2>
+      <div class="grid2">
+        <div><label>业务域</label><input id="vocabDomain" value="general"></div>
+        <div><label>维度</label><select id="vocabDimension"><option>key</option><option>entity</option><option>tag</option></select></div>
+        <div><label>绑定分类（仅 key 必填）</label><select id="vocabCategory"></select></div>
+        <div><label>值格式</label><select id="vocabValueFormat"><option>text</option><option>number</option><option>integer</option><option>boolean</option><option>date</option><option>datetime</option><option>enum</option><option>json</option></select></div>
+      </div>
+      <div class="grid2">
+        <div><label>标准名 canonical_name</label><input id="vocabCanonical" placeholder="lowercase_snake_case"></div>
+        <div><label>别名 aliases（逗号分隔）</label><input id="vocabAliases"></div>
+        <div><label>枚举值（enum 时逗号分隔）</label><input id="vocabEnumValues"></div>
+        <div><label>示例（逗号分隔）</label><input id="vocabExamples"></div>
+      </div>
+      <label>定义</label><input id="vocabDefinition" placeholder="该名词的业务含义">
+      <div class="row"><button id="proposeTermBtn">提交词条（管理员直接生效）</button></div>
+      <h2 style="font-size:15px">重新归类当前记忆（写错 entity/category/key/domain/type 时）</h2>
+      <div class="grid2">
+        <div><label>entity</label><input id="reclassifyEntity"></div>
+        <div><label>domain</label><input id="reclassifyDomain"></div>
+        <div><label>category</label><select id="reclassifyCategory"></select></div>
+        <div><label>type</label><select id="reclassifyType"><option>FACT</option><option>PREFERENCE</option><option>GOAL</option><option>INFERENCE</option><option>UNKNOWN</option></select></div>
+      </div>
+      <label>key</label><input id="reclassifyKey">
+      <label>重新归类原因</label><input id="reclassifyReason" placeholder="例如：修正分类/术语改名">
+      <div class="row"><button id="reclassifyBtn">重新归类</button></div>
+
+      <h2>指令文档（记忆库自动下发）</h2>
+      <div class="row">
+        <button id="instructionsBtn">刷新指令文档</button>
+      </div>
+      <label>选择指令文档</label>
+      <select id="instructionSelect"></select>
+      <div class="grid2">
+        <div><label>标题</label><input id="instructionTitle"></div>
+        <div><label>格式</label><select id="instructionFormat"><option>markdown</option><option>text</option></select></div>
+      </div>
+      <label>内容模板（支持 {{client_id}} 占位符）</label>
+      <textarea id="instructionContent" rows="12" style="width:100%;box-sizing:border-box;font-family:ui-monospace,Consolas,monospace"></textarea>
+      <label>修改原因</label>
+      <input id="instructionReason" placeholder="例如：更新全局记忆规则 / 精简文档">
+      <div class="row"><button id="saveInstructionBtn">保存指令文档</button></div>
+
       <h2>客户端、密钥、审计、备份与索引</h2>
       <div class="row">
         <button id="clientsBtn">客户端</button>
@@ -236,8 +308,12 @@
         setOptions($('searchCategory'), [{ value: '', label: '全部' }, ...bootstrap.categories.map(value => ({ value, label: value }))], x => x.value, x => x.label);
         setOptions($('addCategory'), bootstrap.categories, value => value, value => value);
         $('addCategory').value = 'PREFERENCES';
+        setOptions($('reclassifyCategory'), bootstrap.categories, value => value, value => value);
+        setOptions($('vocabCategory'), [{ value: '', label: '（非 key 不绑定）' }, ...bootstrap.categories.map(value => ({ value, label: value }))], x => x.value, x => x.label);
+        $('vocabCategory').value = 'PREFERENCES';
         statusLabel.textContent = `${bootstrap.system} v${bootstrap.system_version} · ${health.status} · active=${health.memory_count}`;
         show({ bootstrap, health });
+        await loadInstructions();
       } catch (error) { fail(error); }
     }
     async function search() {
@@ -268,6 +344,11 @@
         $('editConfidence').value = payload.confidence;
         $('editTags').value = (payload.tags || []).join(', ');
         $('editValue').value = payload.value;
+        $('reclassifyEntity').value = payload.entity || '';
+        $('reclassifyDomain').value = payload.domain || 'general';
+        $('reclassifyCategory').value = payload.category || 'PREFERENCES';
+        $('reclassifyType').value = payload.type || 'INFERENCE';
+        $('reclassifyKey').value = payload.key || '';
         show(payload);
       } catch (error) { fail(error); }
     }
@@ -375,6 +456,140 @@
         }) }));
       } catch (error) { fail(error); }
     }
+    let vocabTerms = [];
+    async function loadVocabulary(status = 'ACTIVE') {
+      try {
+        const payload = await request(`/api/vocabulary?status=${encodeURIComponent(status)}`);
+        vocabTerms = payload.terms || [];
+        setOptions($('vocabSelect'), vocabTerms, item => item.term_id,
+          item => `${item.term_id} · [${item.status}/${item.dimension}${item.category ? '/' + item.category : ''}] ${item.canonical_name}${item.aliases && item.aliases.length ? ' (别名: ' + item.aliases.join(',') + ')' : ''} · ${item.definition || ''}`.slice(0, 180));
+        show(payload);
+      } catch (error) { fail(error); }
+    }
+    function requireTerm() {
+      const id = $('vocabSelect').value;
+      if (!id) throw new Error('请先刷新词表并选择一个词条');
+      return id;
+    }
+    async function reviewTerm(action) {
+      try {
+        const id = requireTerm();
+        const reason = $('vocabReason').value || `Dashboard ${action}`;
+        show(await request(`/api/vocabulary/terms/${encodeURIComponent(id)}/${action}`, {
+          method: 'POST', body: JSON.stringify({ reason })
+        }));
+        await loadVocabulary(action === 'approve' ? 'ACTIVE' : 'ALL');
+      } catch (error) { fail(error); }
+    }
+    async function renameTerm() {
+      try {
+        const id = requireTerm();
+        const name = $('vocabNewName').value.trim();
+        if (!name) throw new Error('请输入新的标准名');
+        show(await request(`/api/vocabulary/terms/${encodeURIComponent(id)}`, {
+          method: 'PATCH', body: JSON.stringify({ canonical_name: name, reason: $('vocabReason').value || 'Dashboard rename' })
+        }));
+        await loadVocabulary('ACTIVE');
+      } catch (error) { fail(error); }
+    }
+    async function mergeTerm() {
+      try {
+        const id = requireTerm();
+        const target = $('vocabTargetId').value.trim();
+        if (!target) throw new Error('请输入目标词条 term_id');
+        show(await request(`/api/vocabulary/terms/${encodeURIComponent(id)}/merge`, {
+          method: 'POST', body: JSON.stringify({ target_term_id: target, reason: $('vocabReason').value || 'Dashboard merge' })
+        }));
+        await loadVocabulary('ALL');
+      } catch (error) { fail(error); }
+    }
+    async function createDomain() {
+      try {
+        const domain = $('domainId').value.trim();
+        if (!domain) throw new Error('请输入业务域 ID');
+        show(await request('/api/vocabulary/domains', {
+          method: 'POST', body: JSON.stringify({
+            domain, name: $('domainName').value.trim(), description: $('domainDescription').value.trim()
+          })
+        }));
+      } catch (error) { fail(error); }
+    }
+    async function proposeTerm() {
+      try {
+        const dimension = $('vocabDimension').value;
+        const body = {
+          domain: $('vocabDomain').value.trim() || 'general', dimension,
+          canonical_name: $('vocabCanonical').value.trim(),
+          definition: $('vocabDefinition').value.trim(),
+          aliases: splitList($('vocabAliases').value),
+          value_format: $('vocabValueFormat').value,
+          enum_values: splitList($('vocabEnumValues').value),
+          examples: splitList($('vocabExamples').value),
+          reason: $('vocabReason').value || 'Dashboard term proposal'
+        };
+        if (dimension === 'key') body.category = $('vocabCategory').value;
+        show(await request('/api/vocabulary/proposals', { method: 'POST', body: JSON.stringify(body) }));
+        await loadVocabulary('ACTIVE');
+      } catch (error) { fail(error); }
+    }
+    async function reclassifyMemory() {
+      try {
+        const body = {
+          entity: $('reclassifyEntity').value.trim(),
+          domain: $('reclassifyDomain').value.trim(),
+          category: $('reclassifyCategory').value,
+          type: $('reclassifyType').value,
+          key: $('reclassifyKey').value.trim(),
+          reason: $('reclassifyReason').value || 'Dashboard reclassify'
+        };
+        show(await request(`/api/memories/${encodeURIComponent(requireMemory())}/reclassify`, {
+          method: 'POST', body: JSON.stringify(body)
+        }));
+      } catch (error) { fail(error); }
+    }
+    let instructionDocs = [];
+    async function loadInstructions() {
+      try {
+        const payload = await request('/api/instructions');
+        instructionDocs = payload.docs || [];
+        const current = $('instructionSelect').value;
+        setOptions($('instructionSelect'), instructionDocs, item => item.doc_key,
+          item => `${item.doc_key} · ${item.title} · v${item.version}`);
+        if (current && instructionDocs.some(item => item.doc_key === current)) {
+          $('instructionSelect').value = current;
+        } else if (instructionDocs.some(item => item.doc_key === 'global-memory')) {
+          $('instructionSelect').value = 'global-memory';
+        }
+        await loadInstruction($('instructionSelect').value);
+      } catch (error) { fail(error); }
+    }
+    async function loadInstruction(docKey) {
+      try {
+        if (!docKey) return;
+        const doc = await request(`/api/instructions/${encodeURIComponent(docKey)}`);
+        $('instructionTitle').value = doc.title || '';
+        $('instructionFormat').value = doc.format || 'markdown';
+        $('instructionContent').value = doc.template || doc.text || '';
+        show({ doc_key: doc.doc_key, version: doc.version, updated_at: doc.updated_at, checksum: doc.checksum });
+      } catch (error) { fail(error); }
+    }
+    async function saveInstruction() {
+      try {
+        const docKey = $('instructionSelect').value;
+        if (!docKey) throw new Error('请先选择指令文档');
+        const payload = await request(`/api/instructions/${encodeURIComponent(docKey)}`, {
+          method: 'PUT', body: JSON.stringify({
+            title: $('instructionTitle').value.trim(),
+            format: $('instructionFormat').value,
+            content: $('instructionContent').value,
+            reason: $('instructionReason').value || 'Dashboard instruction update'
+          })
+        });
+        show(payload);
+        await loadInstructions();
+        $('instructionSelect').value = docKey;
+      } catch (error) { fail(error); }
+    }
     async function showClients() { try { show(await request('/api/clients')); } catch (error) { fail(error); } }
     async function showKeys() {
       try {
@@ -457,6 +672,20 @@
     $('rejectConflictBtn').onclick = () => resolveConflict('reject');
     $('batchBtn').onclick = batchUpdate;
     $('addBtn').onclick = addCandidate;
+    $('vocabActiveBtn').onclick = () => loadVocabulary('ACTIVE');
+    $('vocabPendingBtn').onclick = () => loadVocabulary('PENDING');
+    $('vocabAllBtn').onclick = () => loadVocabulary('ALL');
+    $('vocabApproveBtn').onclick = () => reviewTerm('approve');
+    $('vocabRejectBtn').onclick = () => reviewTerm('reject');
+    $('vocabDeprecateBtn').onclick = () => reviewTerm('deprecate');
+    $('vocabRenameBtn').onclick = renameTerm;
+    $('vocabMergeBtn').onclick = mergeTerm;
+    $('createDomainBtn').onclick = createDomain;
+    $('proposeTermBtn').onclick = proposeTerm;
+    $('reclassifyBtn').onclick = reclassifyMemory;
+    $('instructionsBtn').onclick = loadInstructions;
+    $('instructionSelect').onchange = () => loadInstruction($('instructionSelect').value);
+    $('saveInstructionBtn').onclick = saveInstruction;
     $('clientsBtn').onclick = showClients;
     $('keysBtn').onclick = showKeys;
     $('issueKeyBtn').onclick = issueKey;
