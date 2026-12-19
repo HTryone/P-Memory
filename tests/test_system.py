@@ -586,6 +586,258 @@ def test_mcp_stdio_two_clients_and_permissions() -> None:
         thread.join(timeout=5)
 
 
+def test_business_domain_scope_and_new_domain_flow() -> None:
+    settings = isolated_settings()
+    service = MemoryService(settings)
+    raw_admin, _ = service.keys.issue("admin", ["read", "write_candidate", "admin"], "admin-client")
+    raw_scoped, _ = service.keys.issue("relay-agent", ["read", "write_candidate"], "relay-agent")
+    raw_new, _ = service.keys.issue("payment-agent", ["read", "write_candidate"], "payment-agent")
+    app = create_app(settings)
+    server, thread, base = launch_server(app)
+    try:
+        admin_headers = {"X-API-Key": raw_admin, "X-Client-Id": "admin-client"}
+        scoped_headers = {
+            "X-API-Key": raw_scoped, "X-Client-Id": "relay-agent", "X-P-Memory-Domain": "relay",
+        }
+        new_headers = {
+            "X-API-Key": raw_new, "X-Client-Id": "payment-agent", "X-P-Memory-Domain": "payment",
+        }
+        with httpx.Client(base_url=base, timeout=10.0) as client:
+            for domain, name in (
+                ("relay", "中转业务"), ("infra", "服务器调优"),
+            ):
+                created = client.post(
+                    "/api/vocabulary/domains", headers=admin_headers,
+                    json={"domain": domain, "name": name, "description": f"{name} domain"},
+                )
+                assert created.status_code == 200, created.text
+            for domain, dimension, name, category in (
+                ("general", "entity", "user", None),
+                ("general", "key", "shared_note", "PREFERENCES"),
+                ("general", "key", "shared_note_2", "PREFERENCES"),
+                ("relay", "entity", "gost", None),
+                ("relay", "key", "port_roles", "CONFIGURATION"),
+                ("relay", "key", "relay_note", "CONFIGURATION"),
+                ("infra", "entity", "sss", None),
+                ("infra", "key", "zram_note", "TECHNICAL"),
+            ):
+                payload = {
+                    "domain": domain, "dimension": dimension, "canonical_name": name,
+                    "definition": f"{name} term", "reason": "test vocabulary",
+                }
+                if category:
+                    payload["category"] = category
+                proposed = client.post("/api/vocabulary/proposals", headers=admin_headers, json=payload)
+                assert proposed.status_code == 200, proposed.text
+                assert proposed.json()["status"] == "ACTIVE"
+
+            def add_memory(domain: str, entity: str, category: str, key: str, value: str) -> str:
+                response = client.post("/api/memories/candidates", headers=admin_headers, json={
+                    "domain": domain, "entity": entity, "category": category, "key": key,
+                    "value": value, "type": "FACT", "confidence": 1.0, "reason": "domain scope test",
+                })
+                assert response.status_code == 200, response.text
+                body = response.json()
+                assert body["candidate_status"] == "CREATED", body
+                return body["memory_id"]
+
+            general_id = add_memory("general", "user", "PREFERENCES", "shared_note", "隔离关键词 共享偏好")
+            relay_id = add_memory("relay", "gost", "CONFIGURATION", "port_roles", "隔离关键词 中转端口")
+            infra_id = add_memory("infra", "sss", "TECHNICAL", "zram_note", "隔离关键词 调优参数")
+
+            def mcp_call(headers: dict, name: str, arguments: dict, request_id: int = 1) -> tuple[bool, object]:
+                response = client.post("/mcp/messages", headers=headers, json={
+                    "jsonrpc": "2.0", "id": request_id, "method": "tools/call",
+                    "params": {"name": name, "arguments": arguments},
+                })
+                assert response.status_code == 200, response.text
+                result = response.json()["result"]
+                payload = json.loads(result["content"][0]["text"])
+                return bool(result.get("isError")), payload
+
+            initialized = client.post("/mcp/messages", headers=scoped_headers, json={
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": {"protocolVersion": "2025-06-18", "clientInfo": {"name": "scope-test", "version": "1.0"}},
+            })
+            assert initialized.status_code == 200, initialized.text
+            assert "relay" in initialized.json()["result"]["instructions"]
+
+            error_flag, bootstrap = mcp_call(scoped_headers, "memory_bootstrap", {})
+            assert error_flag is False
+            assert bootstrap["domain_scope"]["scoped"] is True
+            assert bootstrap["domain_scope"]["default_domain"] == "relay"
+            assert bootstrap["domain_scope"]["visible_domains"] == ["relay", "general"]
+            assert bootstrap["default_domain"] == "relay"
+            assert bootstrap["vocabulary"]["default_domain"] == "relay"
+            assert {item["domain"] for item in bootstrap["vocabulary"]["domains"]} == {"relay", "general"}
+            assert {item["domain"] for item in bootstrap["vocabulary"]["terms"]} <= {"relay", "general"}
+            compact_ids = {item["memory_id"] for item in bootstrap["compact_index"]}
+            assert general_id in compact_ids and relay_id in compact_ids and infra_id not in compact_ids
+
+            error_flag, scoped_search = mcp_call(scoped_headers, "memory_search", {"query": "隔离关键词"})
+            assert error_flag is False
+            found_ids = {item["memory_id"] for item in scoped_search["results"]}
+            assert general_id in found_ids and relay_id in found_ids and infra_id not in found_ids
+
+            error_flag, denied = mcp_call(scoped_headers, "memory_search", {"query": "隔离关键词", "domain": "infra"})
+            assert error_flag is True and denied["error"]["code"] == "FORBIDDEN"
+            error_flag, general_search = mcp_call(
+                scoped_headers, "memory_search", {"query": "隔离关键词", "domain": "general"}
+            )
+            assert error_flag is False
+            assert {item["memory_id"] for item in general_search["results"]} == {general_id}
+
+            error_flag, recent = mcp_call(scoped_headers, "memory_get_recent", {"limit": 50})
+            assert error_flag is False
+            recent_ids = {item["memory_id"] for item in recent}
+            assert general_id in recent_ids and relay_id in recent_ids and infra_id not in recent_ids
+            error_flag, denied = mcp_call(scoped_headers, "memory_get_detail", {"memory_id": infra_id})
+            assert error_flag is True and denied["error"]["code"] == "FORBIDDEN"
+
+            error_flag, written = mcp_call(scoped_headers, "memory_add_candidate", {
+                "entity": "gost", "category": "CONFIGURATION", "key": "relay_note",
+                "value": "作用域默认写入中转域", "type": "FACT", "confidence": 1.0,
+                "reason": "scope default write",
+            })
+            assert error_flag is False and written["candidate_status"] == "CREATED"
+            assert written["domain"] == "relay"
+            error_flag, denied = mcp_call(scoped_headers, "memory_add_candidate", {
+                "domain": "infra", "entity": "sss", "category": "TECHNICAL", "key": "zram_note",
+                "value": "越权写入", "type": "FACT", "confidence": 1.0, "reason": "scope denied",
+            })
+            assert error_flag is True and denied["error"]["code"] == "FORBIDDEN"
+            error_flag, general_write = mcp_call(scoped_headers, "memory_add_candidate", {
+                "domain": "general", "entity": "user", "category": "PREFERENCES", "key": "shared_note_2",
+                "value": "作用域显式写入通用域", "type": "FACT", "confidence": 1.0,
+                "reason": "scope explicit general write",
+            })
+            assert error_flag is False and general_write["candidate_status"] == "CREATED"
+            assert general_write["domain"] == "general"
+
+            rest_bootstrap = client.get("/api/bootstrap", headers=scoped_headers)
+            assert rest_bootstrap.status_code == 200, rest_bootstrap.text
+            rest_payload = rest_bootstrap.json()
+            assert rest_payload["domain_scope"]["default_domain"] == "relay"
+            rest_ids = {item["memory_id"] for item in rest_payload["compact_index"]}
+            assert infra_id not in rest_ids and relay_id in rest_ids
+            rest_search = client.post(
+                "/api/search", headers=scoped_headers, json={"query": "隔离关键词"}
+            )
+            assert rest_search.status_code == 200, rest_search.text
+            assert {item["memory_id"] for item in rest_search.json()["results"]} == {general_id, relay_id}
+
+            unscoped_bootstrap = client.get("/api/bootstrap", headers=admin_headers).json()
+            assert unscoped_bootstrap["domain_scope"]["scoped"] is False
+            unscoped_compact = {item["memory_id"] for item in unscoped_bootstrap["compact_index"]}
+            assert {general_id, relay_id, infra_id} <= unscoped_compact
+            assert {"general", "relay", "infra"} <= {
+                item["domain"] for item in unscoped_bootstrap["vocabulary"]["domains"]
+            }
+
+            error_flag, new_bootstrap = mcp_call(new_headers, "memory_bootstrap", {})
+            assert error_flag is False
+            assert new_bootstrap["domain_scope"]["scoped"] is True
+            assert new_bootstrap["domain_scope"]["default_domain"] == "payment"
+            assert new_bootstrap["domain_scope"]["visible_domains"] == ["payment", "general"]
+            assert "payment" not in {
+                item["domain"] for item in new_bootstrap["vocabulary"]["domains"]
+            }
+
+            error_flag, proposed_entity = mcp_call(new_headers, "memory_propose_term", {
+                "domain": "payment", "domain_name": "支付业务",
+                "domain_description": "支付与结算业务", "dimension": "entity",
+                "canonical_name": "payment", "definition": "支付业务对象",
+                "reason": "new business domain proposal",
+            })
+            assert error_flag is False and proposed_entity["status"] == "PENDING"
+            assert proposed_entity["domain_status"] == "PENDING"
+            assert proposed_entity["domain_proposed"] is True
+            error_flag, proposed_key = mcp_call(new_headers, "memory_propose_term", {
+                "domain": "payment", "dimension": "key", "category": "CONFIGURATION",
+                "canonical_name": "payment_note", "definition": "支付配置说明",
+                "reason": "new business domain proposal",
+            })
+            assert error_flag is False and proposed_key["status"] == "PENDING"
+            assert proposed_key["domain_status"] == "PENDING"
+
+            pending = client.get("/api/vocabulary?status=PENDING", headers=admin_headers)
+            assert pending.status_code == 200, pending.text
+            pending_payload = pending.json()
+            assert "payment" in {item["domain"] for item in pending_payload["domains"]}
+            pending_term_ids = {item["term_id"] for item in pending_payload["terms"]}
+            assert {proposed_entity["term_id"], proposed_key["term_id"]} <= pending_term_ids
+            admin_bootstrap = client.get("/api/bootstrap", headers=admin_headers).json()
+            assert "payment" not in {
+                item["domain"] for item in admin_bootstrap["vocabulary"]["domains"]
+            }
+
+            approved_entity = client.post(
+                f"/api/vocabulary/terms/{proposed_entity['term_id']}/approve",
+                headers=admin_headers, json={"reason": "activate new business domain"},
+            )
+            assert approved_entity.status_code == 200, approved_entity.text
+            assert approved_entity.json()["status"] == "ACTIVE"
+            assert approved_entity.json().get("domain_activated") is True
+            approved_key = client.post(
+                f"/api/vocabulary/terms/{proposed_key['term_id']}/approve",
+                headers=admin_headers, json={"reason": "approve second term"},
+            )
+            assert approved_key.status_code == 200, approved_key.text
+            error_flag, new_bootstrap_active = mcp_call(new_headers, "memory_bootstrap", {})
+            assert error_flag is False
+            assert "payment" in {
+                item["domain"] for item in new_bootstrap_active["vocabulary"]["domains"]
+            }
+            error_flag, new_write = mcp_call(new_headers, "memory_add_candidate", {
+                "entity": "payment", "category": "CONFIGURATION", "key": "payment_note",
+                "value": "新业务默认写入支付域", "type": "FACT", "confidence": 1.0,
+                "reason": "new business write",
+            })
+            assert error_flag is False and new_write["candidate_status"] == "CREATED"
+            assert new_write["domain"] == "payment"
+            error_flag, cross = mcp_call(new_headers, "memory_add_candidate", {
+                "domain": "relay", "entity": "gost", "category": "CONFIGURATION", "key": "relay_note",
+                "value": "新业务越权写中转", "type": "FACT", "confidence": 1.0, "reason": "denied",
+            })
+            assert error_flag is True and cross["error"]["code"] == "FORBIDDEN"
+
+        env = os.environ.copy()
+        env.update({
+            "PYTHONPATH": str(ROOT) + os.pathsep + env.get("PYTHONPATH", ""),
+            "PYTHONIOENCODING": "utf-8",
+            "PMEMORY_URL": base, "PMEMORY_API_KEY": raw_scoped,
+            "PMEMORY_CLIENT_ID": "relay-agent", "PMEMORY_DOMAIN": "relay",
+        })
+        process = subprocess.Popen(
+            [sys.executable, "-m", "pmemory.mcp_stdio"],
+            cwd=str(ROOT), env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True, encoding="utf-8",
+        )
+        try:
+            process.stdin.write(json.dumps({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "memory_bootstrap", "arguments": {}},
+            }) + "\n")
+            process.stdin.flush()
+            line = process.stdout.readline()
+            assert line, process.stderr.read()
+            response = json.loads(line)
+            result = response["result"]
+            bridge_payload = json.loads(result["content"][0]["text"])
+            assert bridge_payload["domain_scope"]["scoped"] is True
+            assert bridge_payload["domain_scope"]["default_domain"] == "relay"
+        finally:
+            try:
+                if process.stdin:
+                    process.stdin.close()
+                process.wait(timeout=5)
+            except Exception:
+                process.kill()
+    finally:
+        server.should_exit = True
+        thread.join(timeout=5)
+
+
 def _expect_code(code: str, fn) -> None:
     try:
         fn()

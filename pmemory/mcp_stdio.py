@@ -21,6 +21,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--url", default=os.environ.get("PMEMORY_URL", "http://127.0.0.1:8787"))
     parser.add_argument("--api-key", default=os.environ.get("PMEMORY_API_KEY", ""))
     parser.add_argument("--client-id", default=os.environ.get("PMEMORY_CLIENT_ID", "mcp-stdio"))
+    parser.add_argument(
+        "--domain",
+        default=os.environ.get("PMEMORY_DOMAIN", "") or os.environ.get("PMEMORY_DEFAULT_DOMAIN", ""),
+        help="Bind this bridge to a business domain (visible: this domain plus general).",
+    )
     parser.add_argument("--timeout", type=float, default=float(os.environ.get("PMEMORY_TIMEOUT", "30")))
     return parser.parse_args()
 
@@ -41,6 +46,9 @@ def main() -> int:
         "X-Client-Id": args.client_id,
         "Accept": "application/json",
     }
+    domain = str(args.domain or "").strip().lower()
+    if domain:
+        headers["X-P-Memory-Domain"] = domain
     with httpx.Client(timeout=args.timeout) as client:
         for raw_line in sys.stdin:
             line = raw_line.strip()

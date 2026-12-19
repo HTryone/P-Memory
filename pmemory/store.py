@@ -276,6 +276,22 @@ def normalize_domain(domain: str | None) -> str:
     return cleaned
 
 
+def expand_visible_domains(domain_scope: str | None) -> list[str] | None:
+    if not domain_scope:
+        return None
+    scoped = normalize_domain(domain_scope)
+    if scoped == DEFAULT_DOMAIN:
+        return [DEFAULT_DOMAIN]
+    return [scoped, DEFAULT_DOMAIN]
+
+
+def _normalize_domains(domains: Iterable[str] | None) -> list[str] | None:
+    if not domains:
+        return None
+    normalized = list(dict.fromkeys(normalize_domain(item) for item in domains if str(item).strip()))
+    return normalized or None
+
+
 def normalize_term_name(dimension: str, raw: str) -> str:
     text = unicodedata.normalize("NFKC", str(raw or "")).strip()
     if dimension in {"entity", "key"}:
@@ -692,10 +708,14 @@ class MemoryStore:
         )
         return {**payload, "already_exists": False}
 
-    def list_domains(self, *, include_archived: bool = False) -> list[dict]:
+    def list_domains(self, *, include_archived: bool = False, include_pending: bool = False) -> list[dict]:
         if include_archived:
             rows = self.connection().execute(
                 "SELECT * FROM vocab_domains ORDER BY domain_id"
+            ).fetchall()
+        elif include_pending:
+            rows = self.connection().execute(
+                "SELECT * FROM vocab_domains WHERE status IN ('ACTIVE', 'PENDING') ORDER BY domain_id"
             ).fetchall()
         else:
             rows = self.connection().execute(
@@ -828,31 +848,72 @@ class MemoryStore:
             domain_row = connection.execute(
                 "SELECT * FROM vocab_domains WHERE domain_id = ?", (domain_id,)
             ).fetchone()
+            domain_status = "ACTIVE"
+            domain_proposed = False
             if domain_row is None:
-                if not auto_approve:
-                    raise AppError(
-                        "VOCABULARY_DOMAIN_REQUIRED",
-                        f"Vocabulary domain '{domain_id}' does not exist. Provide domain_name/domain_description "
-                        "with a vocabulary manager key, or create the domain first.",
-                        422,
-                        {"domain": domain_id, "suggested_tool": "memory_propose_term",
-                         "suggested_arguments": {"domain": domain_id, "domain_name": domain_name or domain_id,
-                                                 "domain_description": domain_description}},
-                    )
                 timestamp = now_iso()
-                connection.execute(
-                    """INSERT INTO vocab_domains(domain_id, name, description, status, created_at, updated_at)
-                       VALUES (?, ?, ?, 'ACTIVE', ?, ?)""",
-                    (domain_id, str(domain_name or domain_id).strip() or domain_id,
-                     str(domain_description or "").strip(), timestamp, timestamp),
-                )
-                self._bump_vocab(connection)
-                self.audit(
-                    actor_id=actor_id, client_id=client_id, action="vocab.domain.create",
-                    resource_type="vocab_domain", resource_id=domain_id, result="success",
-                    status_code=201, connection=connection,
-                    detail={"name": domain_name or domain_id, "description": domain_description},
-                )
+                if auto_approve:
+                    connection.execute(
+                        """INSERT INTO vocab_domains(domain_id, name, description, status, created_at, updated_at)
+                           VALUES (?, ?, ?, 'ACTIVE', ?, ?)""",
+                        (domain_id, str(domain_name or domain_id).strip() or domain_id,
+                         str(domain_description or "").strip(), timestamp, timestamp),
+                    )
+                    self._bump_vocab(connection)
+                    self.audit(
+                        actor_id=actor_id, client_id=client_id, action="vocab.domain.create",
+                        resource_type="vocab_domain", resource_id=domain_id, result="success",
+                        status_code=201, connection=connection,
+                        detail={"name": domain_name or domain_id, "description": domain_description},
+                    )
+                else:
+                    proposed_name = str(domain_name or "").strip()
+                    proposed_description = str(domain_description or "").strip()
+                    if not proposed_name and not proposed_description:
+                        raise AppError(
+                            "VOCABULARY_DOMAIN_REQUIRED",
+                            f"Vocabulary domain '{domain_id}' does not exist. For a new business domain, "
+                            "call memory_propose_term with domain_name and domain_description; the domain and "
+                            "term enter PENDING and an administrator approves the term to activate the domain.",
+                            422,
+                            {"domain": domain_id, "suggested_tool": "memory_propose_term",
+                             "suggested_arguments": {"domain": domain_id, "domain_name": domain_id,
+                                                     "domain_description": proposed_description}},
+                        )
+                    connection.execute(
+                        """INSERT INTO vocab_domains(domain_id, name, description, status, created_at, updated_at)
+                           VALUES (?, ?, ?, 'PENDING', ?, ?)""",
+                        (domain_id, proposed_name or domain_id, proposed_description, timestamp, timestamp),
+                    )
+                    self._bump_vocab(connection)
+                    self.audit(
+                        actor_id=actor_id, client_id=client_id, action="vocab.domain.propose",
+                        resource_type="vocab_domain", resource_id=domain_id, result="success",
+                        status_code=201, connection=connection,
+                        detail={"name": proposed_name or domain_id, "description": proposed_description},
+                    )
+                    domain_proposed = True
+                    domain_status = "PENDING"
+                domain_row = connection.execute(
+                    "SELECT * FROM vocab_domains WHERE domain_id = ?", (domain_id,)
+                ).fetchone()
+            elif domain_row["status"] == "PENDING":
+                if auto_approve:
+                    timestamp = now_iso()
+                    connection.execute(
+                        "UPDATE vocab_domains SET status='ACTIVE', updated_at=? WHERE domain_id=?",
+                        (timestamp, domain_id),
+                    )
+                    self._bump_vocab(connection)
+                    self.audit(
+                        actor_id=actor_id, client_id=client_id, action="vocab.domain.approve",
+                        resource_type="vocab_domain", resource_id=domain_id, result="success",
+                        status_code=200, connection=connection,
+                        detail={"reason": reason},
+                    )
+                    domain_status = "ACTIVE"
+                else:
+                    domain_status = "PENDING"
             elif domain_row["status"] != "ACTIVE":
                 raise ValidationError(f"Vocabulary domain '{domain_id}' is not active.")
 
@@ -919,19 +980,31 @@ class MemoryStore:
                 examples=cleaned_examples, status=status, actor_id=actor_id, client_id=client_id,
                 reason=reason,
             )
-        return {**self._term_payload(row), "already_exists": False, "proposal_status": status}
+        return {
+            **self._term_payload(row),
+            "already_exists": False,
+            "proposal_status": status,
+            "domain_status": domain_status,
+            "domain_proposed": domain_proposed,
+        }
 
     def list_vocabulary(
         self,
         *,
         domain: str | None = None,
+        domains: list[str] | None = None,
         dimension: str | None = None,
         status: str = "ACTIVE",
         category: str | None = None,
     ) -> dict:
         clauses: list[str] = []
         params: list[Any] = []
-        if domain:
+        domain_filter = _normalize_domains(domains)
+        if domain_filter:
+            placeholders = ", ".join("?" for _ in domain_filter)
+            clauses.append(f"domain_id IN ({placeholders})")
+            params.extend(domain_filter)
+        elif domain:
             clauses.append("domain_id = ?")
             params.append(normalize_domain(domain))
         if dimension:
@@ -955,18 +1028,26 @@ class MemoryStore:
             params,
         ).fetchall()
         connection = self.connection()
-        counts = {
-            row["status"]: row["count"]
-            for row in connection.execute(
+        if domain_filter:
+            placeholders = ", ".join("?" for _ in domain_filter)
+            count_rows = connection.execute(
+                f"SELECT status, COUNT(*) AS count FROM vocab_terms WHERE domain_id IN ({placeholders}) GROUP BY status",
+                domain_filter,
+            ).fetchall()
+        else:
+            count_rows = connection.execute(
                 "SELECT status, COUNT(*) AS count FROM vocab_terms GROUP BY status"
             ).fetchall()
-        }
+        counts = {row["status"]: row["count"] for row in count_rows}
+        domains_payload = self.list_domains(include_pending=status_value in {"PENDING", "ALL"})
+        if domain_filter:
+            domains_payload = [item for item in domains_payload if item["domain"] in domain_filter]
         return {
             "version": self.vocab_version(),
             "default_domain": DEFAULT_DOMAIN,
             "value_formats": list(VALUE_FORMATS),
             "dimensions": list(DIMENSIONS),
-            "domains": self.list_domains(),
+            "domains": domains_payload,
             "terms": [self._term_payload(row) for row in rows],
             "counts": counts,
         }
@@ -988,6 +1069,21 @@ class MemoryStore:
                    reviewed_by=?, reviewed_at=?, review_reason=? WHERE term_id=?""",
                 (timestamp, actor_id, timestamp, str(reason or "").strip(), term_id),
             )
+            domain_row = connection.execute(
+                "SELECT * FROM vocab_domains WHERE domain_id = ?", (row["domain_id"],)
+            ).fetchone()
+            domain_activated = bool(domain_row is not None and domain_row["status"] == "PENDING")
+            if domain_activated:
+                connection.execute(
+                    "UPDATE vocab_domains SET status='ACTIVE', updated_at=? WHERE domain_id=?",
+                    (timestamp, row["domain_id"]),
+                )
+                self.audit(
+                    actor_id=actor_id, client_id=client_id, action="vocab.domain.approve",
+                    resource_type="vocab_domain", resource_id=row["domain_id"], result="success",
+                    status_code=200, connection=connection,
+                    detail={"activated_by_term_id": term_id, "reason": reason},
+                )
             self._bump_vocab(connection)
             self.audit(
                 actor_id=actor_id, client_id=client_id, action="vocab.term.approve",
@@ -996,7 +1092,10 @@ class MemoryStore:
                 detail={"canonical_name": row["canonical_name"], "reason": reason},
             )
             updated = connection.execute("SELECT * FROM vocab_terms WHERE term_id = ?", (term_id,)).fetchone()
-        return self._term_payload(updated)
+        payload = self._term_payload(updated)
+        if domain_activated:
+            payload["domain_activated"] = True
+        return payload
 
     def reject_term(
         self, term_id: str, *, actor_id: str, client_id: str, reason: str = ""
@@ -1015,6 +1114,25 @@ class MemoryStore:
                    reviewed_by=?, reviewed_at=?, review_reason=? WHERE term_id=?""",
                 (timestamp, actor_id, timestamp, str(reason or "").strip(), term_id),
             )
+            domain_row = connection.execute(
+                "SELECT * FROM vocab_domains WHERE domain_id = ?", (row["domain_id"],)
+            ).fetchone()
+            if domain_row is not None and domain_row["status"] == "PENDING":
+                remaining = connection.execute(
+                    "SELECT COUNT(*) FROM vocab_terms WHERE domain_id = ? AND status = 'PENDING'",
+                    (row["domain_id"],),
+                ).fetchone()[0]
+                if int(remaining) == 0:
+                    connection.execute(
+                        "UPDATE vocab_domains SET status='REJECTED', updated_at=? WHERE domain_id=?",
+                        (timestamp, row["domain_id"]),
+                    )
+                    self.audit(
+                        actor_id=actor_id, client_id=client_id, action="vocab.domain.reject",
+                        resource_type="vocab_domain", resource_id=row["domain_id"], result="success",
+                        status_code=200, connection=connection,
+                        detail={"reason": reason},
+                    )
             self._bump_vocab(connection)
             self.audit(
                 actor_id=actor_id, client_id=client_id, action="vocab.term.reject",
@@ -2349,6 +2467,7 @@ class MemoryStore:
         self,
         *,
         domain: str | None = None,
+        domains: list[str] | None = None,
         category: str | None = None,
         memory_type: str | None = None,
         status: str | None = None,
@@ -2361,7 +2480,12 @@ class MemoryStore:
     ) -> list[dict]:
         clauses: list[str] = []
         params: list[Any] = []
-        if domain:
+        domain_filter = _normalize_domains(domains)
+        if domain_filter:
+            placeholders = ", ".join("?" for _ in domain_filter)
+            clauses.append(f"domain IN ({placeholders})")
+            params.extend(domain_filter)
+        elif domain:
             clauses.append("domain = ?")
             params.append(normalize_domain(domain))
         if category:
@@ -2391,13 +2515,34 @@ class MemoryStore:
         ).fetchall()
         return [self._memory_payload(row, detail=detail) for row in rows]
 
-    def compact_index(self, *, limit: int = 500) -> list[dict]:
+    def active_memory_count(self, *, domains: list[str] | None = None) -> int:
+        domain_filter = _normalize_domains(domains)
+        if domain_filter:
+            placeholders = ", ".join("?" for _ in domain_filter)
+            row = self.connection().execute(
+                f"SELECT COUNT(*) FROM memories WHERE status = 'ACTIVE' AND domain IN ({placeholders})",
+                domain_filter,
+            ).fetchone()
+        else:
+            row = self.connection().execute(
+                "SELECT COUNT(*) FROM memories WHERE status = 'ACTIVE'"
+            ).fetchone()
+        return int(row[0])
+
+    def compact_index(self, *, limit: int = 500, domains: list[str] | None = None) -> list[dict]:
+        domain_filter = _normalize_domains(domains)
+        params: list[Any] = []
+        where = "WHERE status = 'ACTIVE'"
+        if domain_filter:
+            placeholders = ", ".join("?" for _ in domain_filter)
+            where += f" AND domain IN ({placeholders})"
+            params.extend(domain_filter)
         rows = self.connection().execute(
-            """SELECT memory_id, domain, entity, category, key, type, status, confidence, importance,
+            f"""SELECT memory_id, domain, entity, category, key, type, status, confidence, importance,
                       compact_text, updated_at, version, tags
-               FROM memories WHERE status = 'ACTIVE'
+               FROM memories {where}
                ORDER BY importance DESC, updated_at DESC LIMIT ?""",
-            (limit,),
+            (*params, limit),
         ).fetchall()
         return [
             {
@@ -2416,6 +2561,7 @@ class MemoryStore:
         query: str,
         *,
         domain: str | None = None,
+        domains: list[str] | None = None,
         category: str | None = None,
         memory_type: str | None = None,
         status: str | None = None,
@@ -2435,7 +2581,12 @@ class MemoryStore:
         broad_expression, _ = fts_any_term(query)
         filters: list[str] = []
         params: list[Any] = []
-        if domain:
+        domain_filter = _normalize_domains(domains)
+        if domain_filter:
+            placeholders = ", ".join("?" for _ in domain_filter)
+            filters.append(f"m.domain IN ({placeholders})")
+            params.extend(domain_filter)
+        elif domain:
             filters.append("m.domain = ?")
             params.append(normalize_domain(domain))
         for column, value in (("category", category), ("type", memory_type), ("status", status), ("entity", entity)):

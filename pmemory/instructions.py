@@ -15,6 +15,13 @@ GLOBAL_MEMORY_INSTRUCTIONS = """# P-Memory 全局长期记忆（记忆库自动�
 3. 首次接入时调用 `memory_register_client` 注册 client_id、版本和能力。
 4. 只把与当前任务相关的记忆用于回答；不要输出整个记忆库或任何 API Key。
 
+## 业务分域与工作区作用域
+
+- `general` 是所有工作区共享的公共域，放跨业务的个人偏好、协作纪律、本机环境和工作流规范；每个业务（如 `relay` 中转、`infra` 服务器调优、`controlhub` 3Hub/财务、`pmemory` 记忆库自身）使用独立 domain。
+- 读 `bootstrap.domain_scope`：当 `scoped=true` 时，当前工作区已绑定业务域，`compact_index`、`memory_search`、`memory_get_recent`、词表和详情只返回“作用域 domain + `general`”；其他业务域不可读、不可写，显式传其他业务域会被拒绝。
+- 作用域内写入默认落入作用域 domain；跨业务偏好、通用规则必须显式传 `domain="general"`。写入前先 `memory_search` 查重。
+- 新业务不需要改代码：用 `memory_propose_term` 提议新 domain（传 `domain`、`domain_name`、`domain_description`）及缺失的 entity/key 词条；管理员批准后自动生效，下次 `memory_bootstrap` 即可看到。之后在新业务工作区的 MCP 配置里用 `PMEMORY_DOMAIN`/`--domain`（或 HTTP 头 `X-P-Memory-Domain`）绑定该域。
+
 ## 写入（仅长期有效信息或用户明确要求记住时）
 
 - 先 `memory_search` 查重；用 `memory_add_candidate` 提交，包含 domain、entity、category、key、value、type、confidence、source_ids、tags、detail、reason。
@@ -40,7 +47,7 @@ CLIENT_ONBOARDING_INSTRUCTIONS = """# P-Memory 客户端自助接入（记忆库
 ## 1. 一次接入
 
 1. 服务地址 `http://127.0.0.1:8787`（默认仅本机）；每个客户端一个独立 Key，按最小权限签发，明文只保存到本机 `.secrets/client-keys.txt`。
-2. 有 MCP 时配置 stdio 桥接：`python -m pmemory.mcp_stdio`，`cwd=D:\\P-Memory`，环境变量 `PMEMORY_URL`、`PMEMORY_API_KEY`、`PMEMORY_CLIENT_ID`、`PYTHONPATH=D:\\P-Memory`；也可以走 HTTP JSON-RPC `POST /mcp` 或 REST `/api/...`。
+2. 有 MCP 时配置 stdio 桥接：`python -m pmemory.mcp_stdio`，`cwd=D:\\P-Memory`，环境变量 `PMEMORY_URL`、`PMEMORY_API_KEY`、`PMEMORY_CLIENT_ID`、`PYTHONPATH=D:\\P-Memory`；业务工作区再设 `PMEMORY_DOMAIN=<业务域>`（或 `--domain <业务域>`），让读写自动限定在该业务域 + `general`；HTTP/REST 直接调用时用请求头 `X-P-Memory-Domain`。也可以走 HTTP JSON-RPC `POST /mcp` 或 REST `/api/...`。
 3. 新会话第一件事：调用 `memory_bootstrap`（或 `GET /api/bootstrap`）；返回已包含 `onboarding`、`permissions`、`vocabulary`、`compact_index`、`global_instructions`、`instruction_docs`、`tools`、`read_rules`。
 4. 调用 `memory_register_client` 注册 client_id、版本、能力；按 `compact_index` 与 `memory_search` 使用记忆。
 
@@ -59,6 +66,10 @@ CLIENT_ONBOARDING_INSTRUCTIONS = """# P-Memory 客户端自助接入（记忆库
 
 使用 `bootstrap.vocabulary` 中的 ACTIVE 标准名或别名；缺词调用 `memory_propose_term`；未知 tag 自动登记。只有用户明确确认才写 `FACT`/`PREFERENCE`，AI 推断写 `INFERENCE`。
 
+## 业务隔离与范围
+
+`bootstrap.domain_scope.scoped=true` 时，普通读写只允许作用域业务域和 `general`；跨业务偏好写 `general`，业务内容写作用域域，禁止访问其他业务域。未设置作用域（未配 `PMEMORY_DOMAIN`）的客户端可读全库，默认写入 `general`；建议每个业务工作区都绑定自己的域。新业务先提议 domain 与词条，批准后自动出现在 `bootstrap.vocabulary.domains`。
+
 ## 4. 验收
 
 `python scripts\\verify-client.py --client <client-id>`（只读，不写记忆）。脚本检查 healthz、bootstrap（含 compact_index 与 global_instructions）、first-read、search。
@@ -73,6 +84,7 @@ P-Memory 采用“系统核心固定 + 业务词表由数据库维护”的两�
 - 系统固定：`category`（17 类）、`type`（`FACT/PREFERENCE/GOAL/INFERENCE/UNKNOWN`）、`status`、权限 scope。
 - 业务词表：`domain` 业务域、`entity`、`key`（必须绑定 category）、`tag`。
 - `domain`：2～40 位小写字母开头，只含 `a-z0-9_-`，默认 `general`。
+- 业务隔离：每个业务一个 domain，`general` 是跨业务共享域。提议新业务域时同时传 `domain_name`、`domain_description`；批准后会把新域自动下发给所有客户端，无需改代码。工作区通过 `PMEMORY_DOMAIN`/`--domain` 或 `X-P-Memory-Domain` 绑定后，只能读写该域与 `general`。
 - `entity` / `key`：2～64 位小写 snake_case/kebab-case；`key` 的 category 必须与候选记忆的 `category` 一致，否则 `VOCABULARY_CATEGORY_MISMATCH`。
 - `tag`：允许中文，统一归一化；未知 tag 自动登记为 ACTIVE。
 - `value_format`：`text`（默认）、`number`、`integer`、`boolean`（true/false/1/0/yes/no/是/否）、`date`、`datetime`（带时区）、`enum`（命中 `enum_values`）、`json`。
@@ -90,7 +102,7 @@ P-Memory 采用“系统核心固定 + 业务词表由数据库维护”的两�
 1. 先读 `bootstrap.vocabulary.terms` 复用已有标准名/别名。
 2. 候选写入返回 `VOCABULARY_TERM_REQUIRED` 时，按 `error.details.suggested_arguments` 调用 `memory_propose_term`（可一次批量提交本批缺失词条），也可用 REST `POST /api/vocabulary/proposals`。
 3. 参数：`domain`、`dimension`（entity/key/tag）、`category`（key 必填）、`canonical_name`、`definition`、`aliases`、`value_format`、`enum_values`、`examples`、`reason`。
-4. `admin` / `manage_vocabulary` 提议直接 ACTIVE；传 `domain_name` / `domain_description` 可自动创建新业务域。普通 Key 提议进入 PENDING，等管理员在管理台或审核接口通过后重试。
+4. `admin` / `manage_vocabulary` 提议直接 ACTIVE；传 `domain_name` / `domain_description` 可自动创建新业务域。普通 Key 也可以传 `domain_name` / `domain_description` 提议新业务域：系统先建 `PENDING` 域和 `PENDING` 词条，管理员在管理台或 `POST /api/vocabulary/terms/{term_id}/approve` 通过该域任意词条后，域自动变为 `ACTIVE`，新业务即可使用并在 bootstrap 自动可见；被拒绝的域不占用词表。
 5. 词条已存在会返回 `already_exists: true` 和标准名/状态，直接复用，不要重复创建。
 
 ## 词表演进
@@ -134,7 +146,7 @@ MEMORY_MIGRATION_INSTRUCTIONS = """# P-Memory 记忆迁移规范（记忆库托�
 - `GOAL`：目标、待办、计划。
 - `INFERENCE`：AI 推断/总结，不得标为 FACT/PREFERENCE。
 - `UNKNOWN`：不确定的信息。
-- `domain` 默认 `general`；业务专属内容用业务域（如 `3hub`、`dsh`）。`entity` 用标准对象名（用户相关用 `user`）。`key` 稳定小写并绑定正确 category。`value` 简洁自包含。`detail` 结构化补充。`source_ids` 对应原文来源（迁移时先 `POST /api/sources` 存脱敏原文再引用）。`tags` 优先复用已有 tag。`confidence` / `reason` 必填。
+- `domain` 默认取 `bootstrap.default_domain`（作用域域或 `general`）；业务专属内容用业务域（如 `relay`、`infra`、`controlhub`、`pmemory`），跨业务偏好和通用规则用 `general`。`entity` 用标准对象名（用户相关用 `user`）。`key` 稳定小写并绑定正确 category。`value` 简洁自包含。`detail` 结构化补充。`source_ids` 对应原文来源（迁移时先 `POST /api/sources` 存脱敏原文再引用）。`tags` 优先复用已有 tag。`confidence` / `reason` 必填。
 
 ## 词表、重复与冲突
 

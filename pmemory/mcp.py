@@ -3,11 +3,11 @@ from __future__ import annotations
 from typing import Any, Callable
 
 from pmemory import MEMORY_PROTOCOL_VERSION, __version__, SYSTEM_NAME
-from pmemory.errors import AppError
+from pmemory.errors import AppError, ForbiddenError
 from pmemory.instructions import GLOBAL_MEMORY_INSTRUCTIONS, render_instruction_text
 from pmemory.security import Principal, VALID_SCOPES
 from pmemory.service import ONBOARDING_INSTRUCTIONS, READ_RULES, TOOLS
-from pmemory.store import DEFAULT_DOMAIN
+from pmemory.store import DEFAULT_DOMAIN, expand_visible_domains, normalize_domain
 
 
 PROTOCOL_VERSION = "2025-06-18"
@@ -199,6 +199,80 @@ def _client_id(headers: Any, actor: Principal) -> str:
     return str(headers.get("x-client-id", "")).strip() or actor.client_id
 
 
+def _domain_scope(headers: Any) -> str | None:
+    raw = str(headers.get("x-p-memory-domain", "") or "").strip()
+    return normalize_domain(raw) if raw else None
+
+
+def _scope_forbidden(domain: str, scope: str) -> ForbiddenError:
+    visible = expand_visible_domains(scope) or [DEFAULT_DOMAIN]
+    return ForbiddenError(
+        f"Domain '{domain}' is outside the current workspace scope '{scope}'. "
+        f"Visible domains: {', '.join(visible)}."
+    )
+
+
+def _read_domains(arguments: dict, scope: str | None) -> tuple[str | None, list[str] | None]:
+    explicit = str(arguments.get("domain") or "").strip()
+    if scope:
+        visible = expand_visible_domains(scope) or [DEFAULT_DOMAIN]
+        if explicit:
+            chosen = normalize_domain(explicit)
+            if chosen not in visible:
+                raise _scope_forbidden(chosen, scope)
+            return chosen, None
+        return None, visible
+    return (normalize_domain(explicit) if explicit else None), None
+
+
+def _write_domain(arguments: dict, scope: str | None) -> str:
+    explicit = str(arguments.get("domain") or "").strip()
+    if scope:
+        visible = expand_visible_domains(scope) or [DEFAULT_DOMAIN]
+        chosen = normalize_domain(explicit) if explicit else scope
+        if chosen not in visible:
+            raise _scope_forbidden(chosen, scope)
+        return chosen
+    return normalize_domain(explicit) if explicit else DEFAULT_DOMAIN
+
+
+def _propose_domain(arguments: dict, scope: str | None, store: Any) -> str:
+    explicit = str(arguments.get("domain") or "").strip()
+    if not scope:
+        return normalize_domain(explicit) if explicit else DEFAULT_DOMAIN
+    visible = expand_visible_domains(scope) or [DEFAULT_DOMAIN]
+    chosen = normalize_domain(explicit) if explicit else scope
+    known_domains = {item["domain"] for item in store.list_domains(include_archived=True)}
+    if chosen in known_domains and chosen not in visible:
+        raise _scope_forbidden(chosen, scope)
+    return chosen
+
+
+def _assert_memory_visible(store: Any, memory_id: str, scope: str | None) -> None:
+    if not scope:
+        return
+    memory = store.get_memory(memory_id, detail=False)
+    visible = expand_visible_domains(scope) or [DEFAULT_DOMAIN]
+    if memory.get("domain") not in visible:
+        raise _scope_forbidden(str(memory.get("domain") or ""), scope)
+
+
+def _assert_source_visible(store: Any, source_id: str, scope: str | None) -> None:
+    if not scope:
+        return
+    visible = expand_visible_domains(scope) or [DEFAULT_DOMAIN]
+    domains = {
+        row["domain"]
+        for row in store.connection().execute(
+            """SELECT DISTINCT domain FROM memories
+               WHERE EXISTS (SELECT 1 FROM json_each(memories.source_ids) WHERE value = ?)""",
+            (source_id,),
+        ).fetchall()
+    }
+    if domains and not (domains & set(visible)):
+        raise ForbiddenError(f"Source '{source_id}' is outside the current workspace scope '{scope}'.")
+
+
 def call_tool(
     service: Any,
     name: str,
@@ -214,10 +288,11 @@ def call_tool(
     if rate_limit is not None:
         rate_limit(required_scope, actor.key_id)
     client_id = _client_id(headers, actor)
+    scope = _domain_scope(headers)
     store = service.store
 
     if name == "memory_bootstrap":
-        return service.bootstrap(client_id, actor)
+        return service.bootstrap(client_id, actor, domain_scope=scope)
     if name == "memory_register_client":
         return store.register_client(
             client_id=str(arguments.get("client_id") or client_id),
@@ -225,9 +300,10 @@ def call_tool(
             capabilities=list(arguments.get("capabilities") or []),
         )
     if name == "memory_search":
+        domain, domains = _read_domains(arguments, scope)
         return store.search_memories(
             str(arguments.get("query") or ""),
-            domain=arguments.get("domain"),
+            domain=domain, domains=domains,
             category=arguments.get("category"), memory_type=arguments.get("type"),
             status=arguments.get("status", "ACTIVE"), entity=arguments.get("entity"),
             tag=arguments.get("tag"), valid_from=arguments.get("valid_from"),
@@ -235,14 +311,20 @@ def call_tool(
             limit=min(int(arguments.get("limit", 20)), 100), detail=bool(arguments.get("detail", False)),
         )
     if name == "memory_get":
-        return store.get_memory(str(arguments.get("memory_id") or ""), detail=False)
+        memory_id = str(arguments.get("memory_id") or "")
+        _assert_memory_visible(store, memory_id, scope)
+        return store.get_memory(memory_id, detail=False)
     if name == "memory_get_detail":
-        return store.get_memory(str(arguments.get("memory_id") or ""), detail=True)
+        memory_id = str(arguments.get("memory_id") or "")
+        _assert_memory_visible(store, memory_id, scope)
+        return store.get_memory(memory_id, detail=True)
     if name == "memory_get_source":
-        return store.get_source(str(arguments.get("source_id") or ""))
+        source_id = str(arguments.get("source_id") or "")
+        _assert_source_visible(store, source_id, scope)
+        return store.get_source(source_id)
     if name == "memory_add_candidate":
         return store.add_candidate(
-            domain=str(arguments.get("domain") or DEFAULT_DOMAIN),
+            domain=_write_domain(arguments, scope),
             entity=str(arguments.get("entity") or ""), category=str(arguments.get("category") or ""),
             key=str(arguments.get("key") or ""), value=str(arguments.get("value") or ""),
             memory_type=str(arguments.get("type") or "INFERENCE"), detail=dict(arguments.get("detail") or {}),
@@ -253,29 +335,47 @@ def call_tool(
             auto_register_terms=actor.has("manage_vocabulary"),
         )
     if name == "memory_update":
+        memory_id = str(arguments.get("memory_id") or "")
+        _assert_memory_visible(store, memory_id, scope)
         return store.update_memory(
-            str(arguments.get("memory_id") or ""), value=arguments.get("value"),
+            memory_id, value=arguments.get("value"),
             detail=arguments.get("detail"), reason=str(arguments.get("reason") or "MCP administrative update"),
             actor_id=actor.key_id, client_id=client_id, status=arguments.get("status"),
             confidence=arguments.get("confidence"), tags=arguments.get("tags"),
         )
     if name == "memory_merge":
+        primary_id = str(arguments.get("primary_id") or "")
+        duplicate_id = str(arguments.get("duplicate_id") or "")
+        _assert_memory_visible(store, primary_id, scope)
+        _assert_memory_visible(store, duplicate_id, scope)
         return service.merge(
-            str(arguments.get("primary_id") or ""), str(arguments.get("duplicate_id") or ""),
+            primary_id, duplicate_id,
             reason=str(arguments.get("reason") or "MCP merge"), actor_id=actor.key_id, client_id=client_id,
         )
     if name == "memory_archive":
+        memory_id = str(arguments.get("memory_id") or "")
+        _assert_memory_visible(store, memory_id, scope)
         return service.archive(
-            str(arguments.get("memory_id") or ""), status=str(arguments.get("status") or "ARCHIVED"),
+            memory_id, status=str(arguments.get("status") or "ARCHIVED"),
             reason=str(arguments.get("reason") or "MCP archive"), actor_id=actor.key_id, client_id=client_id,
         )
     if name == "memory_restore":
+        memory_id = str(arguments.get("memory_id") or "")
+        _assert_memory_visible(store, memory_id, scope)
         return store.restore_version(
-            str(arguments.get("memory_id") or ""), int(arguments.get("version", 0)), actor.key_id, client_id
+            memory_id, int(arguments.get("version", 0)), actor.key_id, client_id
         )
     if name == "memory_reclassify":
+        memory_id = str(arguments.get("memory_id") or "")
+        _assert_memory_visible(store, memory_id, scope)
+        requested_domain = arguments.get("domain")
+        if scope and requested_domain:
+            chosen = normalize_domain(str(requested_domain))
+            visible = expand_visible_domains(scope) or [DEFAULT_DOMAIN]
+            if chosen not in visible:
+                raise _scope_forbidden(chosen, scope)
         return store.reclassify_memory(
-            str(arguments.get("memory_id") or ""),
+            memory_id,
             entity=arguments.get("entity"), category=arguments.get("category"),
             key=arguments.get("key"), domain=arguments.get("domain"),
             memory_type=arguments.get("type"), reason=str(arguments.get("reason") or "MCP reclassify"),
@@ -283,11 +383,14 @@ def call_tool(
             auto_register_terms=actor.has("manage_vocabulary"),
         )
     if name == "memory_history":
-        return store.history(str(arguments.get("memory_id") or ""))
+        memory_id = str(arguments.get("memory_id") or "")
+        _assert_memory_visible(store, memory_id, scope)
+        return store.history(memory_id)
     if name == "memory_get_recent":
+        domain, domains = _read_domains(arguments, scope)
         return store.list_memories(
             status="ACTIVE", limit=min(int(arguments.get("limit", 100)), 200),
-            domain=arguments.get("domain"), category=arguments.get("category"),
+            domain=domain, domains=domains, category=arguments.get("category"),
             tag=arguments.get("tag"), detail=False,
         )
     if name == "memory_get_instruction":
@@ -296,7 +399,7 @@ def call_tool(
         return store.health()
     if name == "memory_propose_term":
         return store.propose_term(
-            domain=arguments.get("domain") or DEFAULT_DOMAIN,
+            domain=_propose_domain(arguments, scope, store),
             dimension=str(arguments.get("dimension") or ""),
             canonical_name=str(arguments.get("canonical_name") or ""),
             category=arguments.get("category"),
@@ -312,8 +415,17 @@ def call_tool(
             actor_id=actor.key_id, client_id=client_id,
         )
     if name == "memory_list_vocabulary":
+        if scope:
+            explicit = str(arguments.get("domain") or "").strip()
+            if explicit:
+                vocabulary_domain, vocabulary_domains = _read_domains(arguments, scope)
+            else:
+                vocabulary_domain, vocabulary_domains = None, expand_visible_domains(scope)
+        else:
+            vocabulary_domain = arguments.get("domain")
+            vocabulary_domains = None
         return store.list_vocabulary(
-            domain=arguments.get("domain"), dimension=arguments.get("dimension"),
+            domain=vocabulary_domain, domains=vocabulary_domains, dimension=arguments.get("dimension"),
             status=str(arguments.get("status") or "ACTIVE"), category=arguments.get("category"),
         )
     if name == "memory_review_term":
@@ -362,6 +474,15 @@ def handle_message(
         params = message.get("params") or {}
         requested = params.get("protocolVersion")
         selected = str(requested) if requested in SUPPORTED_PROTOCOLS else PROTOCOL_VERSION
+        scope = _domain_scope(headers)
+        scope_notes = ""
+        if scope:
+            visible = expand_visible_domains(scope) or [DEFAULT_DOMAIN]
+            scope_notes = (
+                f"\n\n当前工作区业务域作用域：{scope}（可见域：{', '.join(visible)}）。"
+                f"读写默认只作用于这些域；写入默认落入 {scope}，跨业务偏好显式传 domain='general'；"
+                "不要访问其他业务域。新业务用 memory_propose_term 提议新域和词条，批准后自动出现在 bootstrap。"
+            )
         return {
             "jsonrpc": "2.0", "id": request_id,
             "result": {
@@ -370,7 +491,7 @@ def handle_message(
                 "serverInfo": {"name": "pmemory", "version": __version__, "title": SYSTEM_NAME},
                 "instructions": (
                     render_instruction_text(GLOBAL_MEMORY_INSTRUCTIONS, "any")
-                    + "\n\n" + ONBOARDING_INSTRUCTIONS + " " + " ".join(READ_RULES)
+                    + "\n\n" + ONBOARDING_INSTRUCTIONS + " " + " ".join(READ_RULES) + scope_notes
                 ),
             },
         }

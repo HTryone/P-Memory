@@ -18,7 +18,15 @@ from pmemory.instructions import (
     render_instruction_text,
 )
 from pmemory.security import BackupCipher, KeyManager
-from pmemory.store import CATEGORIES, MEMORY_TYPES, STATUSES, MemoryStore
+from pmemory.store import (
+    CATEGORIES,
+    DEFAULT_DOMAIN,
+    MEMORY_TYPES,
+    STATUSES,
+    MemoryStore,
+    expand_visible_domains,
+    normalize_domain,
+)
 from pmemory.textindex import canonical_json
 from pmemory.timeutil import now_iso
 
@@ -33,6 +41,7 @@ READ_RULES = [
     "Submit durable memory only with memory_add_candidate using ACTIVE terms; include source evidence, type, confidence and reason. Never store API keys, passwords, tokens or transient chat.",
     "Corrections: memory_update for value/detail/tags/confidence/status (versioned; memory_restore rolls back); memory_reclassify for entity/category/key/domain/type; memory_merge for duplicates; archive or delete instead of overwriting history.",
     "Global rules and guides live in the memory database: follow global_instructions from bootstrap; read other docs with memory_get_instruction(doc_key) (listed in bootstrap.instruction_docs). Do not rely on stale local docs.",
+    "Business domains: `general` is shared across every workspace; business memories live in their own domain. When bootstrap.domain_scope.scoped is true, reads and writes are limited to the scope domain plus `general` (default writes go to the scope domain; pass domain='general' explicitly for cross-business preferences). Never read or write another business domain from a scoped workspace; propose missing terms/domains with memory_propose_term.",
     "Respect bootstrap.permissions: never attempt operations outside your scopes; never output or log API keys or the whole memory library.",
 ]
 
@@ -56,7 +65,7 @@ TOOLS = [
     {"name": "memory_list_vocabulary", "permission": "read", "description": "List vocabulary domains and terms (ACTIVE by default; status=PENDING/REJECTED/DEPRECATED/ALL for review)."},
     {"name": "memory_get_instruction", "permission": "read", "description": "Read a DB-hosted instruction document (doc_key; global-memory is already included in memory_bootstrap by default; see bootstrap.instruction_docs for all docs)."},
     {"name": "memory_add_candidate", "permission": "write_candidate", "description": "Submit a durable candidate memory with source evidence. entity/key must be ACTIVE vocabulary terms in the chosen domain (missing terms return VOCABULARY_TERM_REQUIRED with suggested arguments); tags auto-register."},
-    {"name": "memory_propose_term", "permission": "propose_term", "description": "Propose or extend business vocabulary: domain, dimension (entity/key/tag), category (required for key), canonical_name, definition, aliases, value_format/enum_values/examples. Managers (admin/manage_vocabulary) auto-activate and auto-create domains; others create PENDING proposals."},
+    {"name": "memory_propose_term", "permission": "propose_term", "description": "Propose or extend business vocabulary: domain, dimension (entity/key/tag), category (required for key), canonical_name, definition, aliases, value_format/enum_values/examples. Managers (admin/manage_vocabulary) auto-activate and auto-create domains; others create PENDING proposals, and can propose a new business domain by passing domain plus domain_name/domain_description (approving its term activates the domain)."},
     {"name": "memory_update", "permission": "manage_memory", "description": "Update value/detail/tags/confidence/status of an existing memory while preserving a version snapshot."},
     {"name": "memory_reclassify", "permission": "manage_memory", "description": "Change entity/category/key/domain/type of an existing memory (versioned) to fix wrong classification or vocabulary renames."},
     {"name": "memory_merge", "permission": "manage_memory", "description": "Merge two memories while preserving both histories."},
@@ -77,10 +86,20 @@ class MemoryService:
     def library_id() -> str:
         return "library_personal_001"
 
-    def bootstrap(self, client_id: str, actor: Any = None, compact_limit: int = 100) -> dict:
+    def bootstrap(
+        self,
+        client_id: str,
+        actor: Any = None,
+        compact_limit: int = 100,
+        domain_scope: str | None = None,
+    ) -> dict:
         self.store.touch_client(client_id)
+        scope = normalize_domain(domain_scope) if domain_scope else None
+        visible_domains = expand_visible_domains(scope)
         stats = self.store.stats()
-        vocabulary = self.store.list_vocabulary(status="ACTIVE")
+        vocabulary = self.store.list_vocabulary(status="ACTIVE", domains=visible_domains)
+        if scope:
+            vocabulary = {**vocabulary, "default_domain": scope}
         scopes = list(getattr(actor, "scopes", []) or [])
         effective_scopes = actor.effective_scopes() if actor is not None else ["read"]
         can = {
@@ -132,7 +151,7 @@ class MemoryService:
                 ],
                 "propose_term": [
                     "Call memory_propose_term with domain (default 'general'), dimension ('entity' | 'key' | 'tag'), canonical_name, category (required for key), definition, aliases, value_format/enum_values/examples and reason.",
-                    "For a new business domain, pass domain plus domain_name/domain_description. Managers (admin/manage_vocabulary) auto-create the domain and auto-activate the term; other clients get PENDING and must ask an administrator to approve it (REST POST /api/vocabulary/terms/{term_id}/approve or admin console).",
+                    "For a new business domain, pass domain plus domain_name/domain_description. Managers (admin/manage_vocabulary) auto-create the domain and auto-activate the term; other clients get a PENDING domain and PENDING term, and approving the term (REST POST /api/vocabulary/terms/{term_id}/approve or admin console) activates the domain. After activation it is auto-discovered by bootstrap.",
                     "canonical_name for entity/key must be lowercase snake_case/kebab-case (a-z, 0-9, '_' or '-', 2-64 chars); tags allow Chinese and are normalized.",
                     "If the term already exists, the response returns already_exists=true with the canonical_name to use; do not create duplicates.",
                 ],
@@ -147,6 +166,11 @@ class MemoryService:
                     "Prefer documenting provenance: create a source per source document/conversation and reference source_ids.",
                     "Prefer reusing ACTIVE vocabulary; propose missing business terms in batch via memory_propose_term.",
                     "Report counts: CREATED, DUPLICATE_MERGED, CONFLICT_CREATED, PENDING_TERM; never dump the whole library.",
+                ],
+                "domain_scope": [
+                    "general is shared across all workspaces and holds cross-business user preferences, discipline and environment facts; each business has its own domain (for example relay, infra, controlhub, pmemory).",
+                    "When bootstrap.domain_scope.scoped is true, reads and writes default to the scope domain plus general; do not read or write other business domains. Default candidate writes go to the scope domain; pass domain='general' explicitly for cross-business preferences.",
+                    "For a new business, propose a new domain together with its missing entity/key terms via memory_propose_term(domain=..., domain_name=..., domain_description=..., dimension=..., canonical_name=...). After approval the domain and terms are auto-discovered by bootstrap; no code change is needed.",
                 ],
                 "handle_conflict": [
                     "memory_add_candidate returns candidate_status CONFLICT_CREATED and never overwrites the active memory.",
@@ -191,10 +215,27 @@ class MemoryService:
             ),
         }
         safe_limit = max(1, min(int(compact_limit or 100), 200))
-        compact_index = self.store.compact_index(limit=safe_limit)
+        compact_index = self.store.compact_index(limit=safe_limit, domains=visible_domains)
         global_doc = self.get_instruction(GLOBAL_MEMORY_DOC_KEY, client_id)
         instruction_docs = self.store.list_instruction_docs(include_content=False)
-        active_count = int(stats["active_memory_count"])
+        active_count = (
+            self.store.active_memory_count(domains=visible_domains)
+            if visible_domains else int(stats["active_memory_count"])
+        )
+        all_domains = [item["domain"] for item in self.store.list_domains()]
+        domain_scope_payload = {
+            "scoped": bool(scope),
+            "default_domain": scope or DEFAULT_DOMAIN,
+            "visible_domains": visible_domains or all_domains,
+            "shared_domains": [DEFAULT_DOMAIN],
+            "note": (
+                "Workspace is bound to a business domain: reads and writes are limited to visible_domains "
+                "(the scope domain plus general)."
+                if scope
+                else "No workspace domain scope is set: all domains are visible; writes default to general. "
+                     "Set PMEMORY_DOMAIN/--domain on the MCP bridge or the X-P-Memory-Domain header to bind a business domain."
+            ),
+        }
         return {
             "system": SYSTEM_NAME,
             "system_version": __version__,
@@ -207,7 +248,8 @@ class MemoryService:
             "categories": list(CATEGORIES),
             "memory_types": list(MEMORY_TYPES),
             "statuses": list(STATUSES),
-            "default_domain": self.store.DEFAULT_DOMAIN if hasattr(self.store, "DEFAULT_DOMAIN") else "general",
+            "default_domain": scope or DEFAULT_DOMAIN,
+            "domain_scope": domain_scope_payload,
             "vocabulary": vocabulary,
             "permissions": permissions,
             "onboarding": onboarding,
@@ -235,18 +277,29 @@ class MemoryService:
                 "1) Follow global_instructions and read_rules; 2) memory_register_client (first connection); "
                 "3) compact_index is already loaded, use memory_search for task recall; 4) write only durable "
                 "memories with memory_add_candidate using vocabulary terms (propose missing terms with "
-                "memory_propose_term); 5) read more DB-hosted guides with memory_get_instruction(doc_key)."
+                "memory_propose_term); 5) respect bootstrap.domain_scope (business domains are isolated, general "
+                "is shared); 6) read more DB-hosted guides with memory_get_instruction(doc_key)."
             ),
             "last_sync_at": self.store.last_sync_at(),
             "generated_at": now_iso(),
         }
 
-    def first_read(self, client_id: str, limit: int = 100) -> dict:
+    def first_read(self, client_id: str, limit: int = 100, domain_scope: str | None = None) -> dict:
         self.store.touch_client(client_id)
+        scope = normalize_domain(domain_scope) if domain_scope else None
+        visible_domains = expand_visible_domains(scope)
+        all_domains = [item["domain"] for item in self.store.list_domains()]
         return {
             "library_id": self.library_id(),
             "client_id": client_id,
-            "compact_index": self.store.compact_index(limit=limit),
+            "compact_index": self.store.compact_index(limit=limit, domains=visible_domains),
+            "default_domain": scope or DEFAULT_DOMAIN,
+            "domain_scope": {
+                "scoped": bool(scope),
+                "default_domain": scope or DEFAULT_DOMAIN,
+                "visible_domains": visible_domains or all_domains,
+                "shared_domains": [DEFAULT_DOMAIN],
+            },
             "vocabulary_version": self.store.vocab_version(),
             "categories": list(CATEGORIES),
             "read_rules": READ_RULES,

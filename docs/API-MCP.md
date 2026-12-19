@@ -19,6 +19,8 @@ X-Client-Id: codex-desktop
 
 `X-Client-Id` 可选；未提供时使用签发 Key 时绑定的 `client_id`。所有时间字段为带时区的 ISO-8601（推荐 `2026-12-19T08:00:00+08:00` 或 `...Z`），服务端统一转 UTC 存储。
 
+`X-P-Memory-Domain` 可选（MCP stdio 桥接用 `PMEMORY_DOMAIN` / `--domain` 自动发送）：绑定业务域作用域。设置后，bootstrap 的 `compact_index`、`memory_search`、`memory_get_recent`、词表与详情只返回“该业务域 + `general`”；写入默认落入该业务域，显式写其他业务域返回 `403 FORBIDDEN`；`general` 始终可见，用于跨业务偏好和通用规则。不设置时保持全库可见、默认写 `general`。`/api/bootstrap` 与 `/api/first-read` 返回 `domain_scope: {scoped, default_domain, visible_domains, shared_domains, note}`。
+
 Scope：
 
 | Scope | 能力 |
@@ -50,7 +52,7 @@ Scope：
 | GET | `/` | 无需 Key | 返回管理台 HTML；实际操作需要输入管理员 Key |
 | GET | `/api/health` | read | 数据库状态、FTS5 integrity-check、记忆/来源/版本/客户端/冲突/审计计数 |
 | GET | `/api/protocol` | read | 系统/协议版本与工具列表 |
-| GET | `/api/bootstrap?compact_limit=100` | read | 系统版本、library_id、分类、类型、状态、19 个工具、读取规则、权限、词表、`compact_index`（默认加载 100 条）、`global_instructions`、`instruction_docs`、初始化状态、last_sync_at、next_step；同时 touch 客户端 |
+| GET | `/api/bootstrap?compact_limit=100` | read | 系统版本、library_id、分类、类型、状态、19 个工具、读取规则、权限、`domain_scope`、词表、`compact_index`（默认加载 100 条）、`global_instructions`、`instruction_docs`、初始化状态、last_sync_at、next_step；同时 touch 客户端 |
 | GET | `/api/first-read?limit=100` | read | 返回 Compact Memory 索引（ACTIVE，按 importance/updated_at 排序，最多 500）及 DB 托管的 `global_instructions` |
 | GET | `/api/instructions` | read | 列出 DB 托管的指令文档元数据（不含正文） |
 | GET | `/api/instructions/{doc_key}` | read | 读取指令文档（`text` 为按客户端渲染后的正文，`template` 为可编辑模板） |
@@ -185,7 +187,7 @@ Scope：
 | `memory_merge` | manage_memory | 参数 `primary_id`、`duplicate_id`、`reason` |
 | `memory_archive` | manage_memory | 参数 `memory_id`、`status`（默认 ARCHIVED）、`reason` |
 | `memory_restore` | manage_memory | 参数 `memory_id`、`version` |
-| `memory_propose_term` | propose_term | 参数 `domain`、`dimension`（entity/key/tag）、`category`（key 必填）、`canonical_name`、`definition`、`aliases`、`value_format`、`enum_values`、`examples`、`reason`、`domain_name`、`domain_description`；manager 直接 ACTIVE 并自动建域 |
+| `memory_propose_term` | propose_term | 参数 `domain`、`dimension`（entity/key/tag）、`category`（key 必填）、`canonical_name`、`definition`、`aliases`、`value_format`、`enum_values`、`examples`、`reason`、`domain_name`、`domain_description`；manager 直接 ACTIVE 并自动建域；普通客户端传 `domain_name/domain_description` 可提议新业务域，域和词条进入 PENDING，管理员通过该域任意词条后域自动 ACTIVE |
 | `memory_list_vocabulary` | read | 参数 `domain`、`dimension`、`category`、`status`（默认 ACTIVE，可为 PENDING/REJECTED/DEPRECATED/ALL） |
 | `memory_review_term` | manage_vocabulary | 参数 `term_id`、`action`（approve/reject/update/deprecate/merge）、`reason` 及对应修改字段 |
 | `memory_history` | read | 参数 `memory_id` |
@@ -255,7 +257,7 @@ python -m pmemory.mcp_stdio
 | GET | `/api/vocabulary?status=ACTIVE&domain=&dimension=&category=` | read | 列出词表；status 可为 ACTIVE/PENDING/REJECTED/DEPRECATED/ALL |
 | GET | `/api/vocabulary/proposals?status=PENDING&domain=` | read | 列出待审提议 |
 | POST | `/api/vocabulary/domains` | manage_vocabulary | body：`domain`、`name`、`description` |
-| POST | `/api/vocabulary/proposals` | propose_term | 提议词条；manager 直接 ACTIVE 并可按 `domain_name/domain_description` 自动建域 |
+| POST | `/api/vocabulary/proposals` | propose_term | 提议词条；manager 直接 ACTIVE 并可按 `domain_name/domain_description` 自动建域；普通 Key 提议新业务域时为 PENDING 域 + PENDING 词条 |
 | POST | `/api/vocabulary/terms/{term_id}/approve` | manage_vocabulary | 通过待审词条（可带 `reason`） |
 | POST | `/api/vocabulary/terms/{term_id}/reject` | manage_vocabulary | 驳回待审词条 |
 | PATCH | `/api/vocabulary/terms/{term_id}` | manage_vocabulary | 改名/更新定义/别名/分类/值格式/枚举/示例；改名自动保留旧名为别名并重归类现有记忆 |
@@ -271,7 +273,7 @@ python -m pmemory.mcp_stdio
 | `VOCABULARY_TERM_DEPRECATED` | 422 | 词条已弃用；改用 ACTIVE 词条或提议替代词 |
 | `VOCABULARY_CATEGORY_MISMATCH` | 422 | key 绑定的 category 与候选 category 不一致；改 category 或使用该 category 下的 key |
 | `VOCABULARY_ALIAS_CONFLICT` | 409 | 标准名/别名冲突；`details` 给出已有 `term_id/canonical_name`，直接复用 |
-| `VOCABULARY_DOMAIN_REQUIRED` | 422 | 业务域不存在；manager 传 `domain_name/domain_description` 自动建域，普通调用者需管理员先建域 |
+| `VOCABULARY_DOMAIN_REQUIRED` | 422 | 业务域不存在；manager 传 `domain_name/domain_description` 自动建域；普通调用者需同时传 `domain_name/domain_description` 提议新域（进入 PENDING），不传则提示补充 |
 
 ### 5.3 写入校验补充
 

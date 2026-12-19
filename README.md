@@ -55,6 +55,7 @@ stdio 桥接（推荐）：
         "PMEMORY_URL": "http://127.0.0.1:8787",
         "PMEMORY_API_KEY": "<client-keys.txt 中该客户端的 Key>",
         "PMEMORY_CLIENT_ID": "<client-id>",
+        "PMEMORY_DOMAIN": "<业务域，如 relay；不填则可读全库>",
         "PYTHONPATH": "D:\\P-Memory"
       }
     }
@@ -63,6 +64,13 @@ stdio 桥接（推荐）：
 ```
 
 HTTP：`POST http://127.0.0.1:8787/mcp`；REST：`/api/...`，请求头 `X-API-Key` 或 `Authorization: Bearer`。共 19 个 MCP 工具，详见 `docs/API-MCP.md`。
+
+**业务隔离（可选但推荐）**：每个业务工作区在 MCP 配置里设 `PMEMORY_DOMAIN=<业务域>`（或 `--domain`；HTTP/REST 用请求头 `X-P-Memory-Domain`）。绑定后：
+
+- 读取（bootstrap 的 `compact_index`、`memory_search`、`memory_get_recent`、词表、详情）只返回“该业务域 + `general`”，其他业务域不可见；
+- 写入默认落入该业务域，跨业务偏好/通用规则显式传 `domain="general"`；写其他业务域会被拒绝；
+- 未绑定作用域的客户端保持原行为（全库可见，默认写 `general`），用于跨业务查询和管理；
+- 新业务：用 `memory_propose_term` 提议新 domain 和缺失词条（管理台也可建），批准后自动出现在所有客户端 `bootstrap.vocabulary.domains`，无需改代码；再给新工作区配上 `PMEMORY_DOMAIN=<新域>` 即可。
 
 安装客户端全局默认加载：
 
@@ -104,7 +112,7 @@ python scripts\verify-e2e.py
 python scripts\verify-client.py --client generic-ai
 ```
 
-- `run-tests.py`：隔离临时数据库运行 9 组自动化测试（含 DB 指令文档默认加载/版本历史、词表全生命周期、权限矩阵、迁移兼容）。
+- `run-tests.py`：隔离临时数据库运行 10 组自动化测试（含 DB 指令文档默认加载/版本历史、词表全生命周期、业务域作用域隔离与新业务域提议、权限矩阵、迁移兼容）。
 - `verify-e2e.py`：随机端口真实服务进程，覆盖健康检查、bootstrap 默认加载、指令文档更新与重启持久化、词表、检索、版本、冲突、加密备份恢复、MCP stdio 双客户端、权限与 Key 撤销。
 - `verify-client.py`：只读接入验收，不写任何记忆。
 
