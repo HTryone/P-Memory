@@ -167,6 +167,43 @@ func (handler *Handler) handleCredentialRoute(writer http.ResponseWriter, reques
 		writeJSON(writer, http.StatusOK, result)
 		return true
 
+	case request.Method == http.MethodPost && path == "/api/credentials/purge":
+		principal, ok := handler.requireScope(writer, request, "manage_secrets")
+		if !ok {
+			return true
+		}
+		payload, err := decodeJSONObject(request)
+		if err != nil {
+			writeError(writer, http.StatusBadRequest, "VALIDATION_ERROR", err.Error(), nil)
+			return true
+		}
+		scope, err := handler.scopeFor(writer, request, principal, firstNonEmpty(stringValue(payload["workspace"]), workspaceQuery))
+		if err != nil {
+			handler.writeStoreError(writer, err)
+			return true
+		}
+		_, domains, err := scope.readFilter(stringValue(payload["domain"]))
+		if err != nil {
+			handler.writeStoreError(writer, err)
+			return true
+		}
+		dryRun := true
+		if value, exists := payload["dry_run"]; exists {
+			dryRun = boolValue(value)
+		}
+		native := handler.nativeStore()
+		if native == nil {
+			writeError(writer, http.StatusNotImplemented, "NOT_IMPLEMENTED", "credentials require the native store", nil)
+			return true
+		}
+		result, err := native.PurgeSecrets(dryRun, domains)
+		if err != nil {
+			handler.writeStoreError(writer, err)
+			return true
+		}
+		writeJSON(writer, http.StatusOK, result)
+		return true
+
 	case request.Method == http.MethodPost && path == "/api/credentials/reencrypt":
 		principal, ok := handler.requireScope(writer, request, "admin")
 		if !ok {
