@@ -12,7 +12,7 @@ import (
 
 func runService(args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: pmemory-go service <start|stop|status|backup|verify-backup|restore-backup>")
+		fmt.Fprintln(os.Stderr, "usage: pmemory-go service <start|stop|status|backup|verify-backup|restore-backup|autostart>")
 		return 2
 	}
 	root := executableRoot()
@@ -31,8 +31,29 @@ func runService(args []string) int {
 		return runServiceStatus(root)
 	case "backup", "verify-backup", "restore-backup":
 		return runServiceBackup(executable, command, args[1:])
+	case "autostart":
+		return runServiceAutostart(args[1:])
 	default:
 		fmt.Fprintln(os.Stderr, "unknown service action:", command)
+		return 2
+	}
+}
+
+// runServiceAutostart toggles the login startup entry.
+func runServiceAutostart(args []string) int {
+	action := ""
+	if len(args) > 0 {
+		action = strings.ToLower(strings.TrimSpace(args[0]))
+	}
+	switch action {
+	case "on", "enable":
+		return autostartEnable()
+	case "off", "disable":
+		return autostartDisable()
+	case "status", "":
+		return autostartStatus()
+	default:
+		fmt.Fprintln(os.Stderr, "usage: pmemory-go service autostart <on|off|status>")
 		return 2
 	}
 }
@@ -42,8 +63,15 @@ func runServiceStart(executable string) int {
 	if addr := lastUsedAddr(executableRoot()); addr != "" {
 		arguments = []string{executable, "--addr", addr}
 	}
+	devNull, err := os.OpenFile(os.DevNull, os.O_RDWR, 0)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "start failed:", err)
+		return 1
+	}
+	defer devNull.Close()
 	process, err := os.StartProcess(executable, arguments, &os.ProcAttr{
-		Files: []*os.File{os.Stdin, os.Stdout, os.Stderr},
+		Files: []*os.File{devNull, devNull, devNull},
+		Sys:   detachedProcAttr(),
 	})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "start failed:", err)
@@ -136,6 +164,9 @@ func runServiceBackup(executable, command string, args []string) int {
 			return 2
 		}
 		arguments = []string{"backup", "restore", "--root", root, "--file", file}
+		if confirm := backupArgument(args, "--confirm-phrase"); confirm != "" {
+			arguments = append(arguments, "--confirm-phrase", confirm)
+		}
 	}
 	child := exec.Command(executable, arguments...)
 	child.Stdout = os.Stdout

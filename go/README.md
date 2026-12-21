@@ -1,6 +1,6 @@
 # P-Memory Go 实现
 
-本目录是 P-Memory 的完整 Go 实现（`0.6.2-go`，schema `6`，protocol `1.5`，31 个 MCP 工具）。生产与开发均只运行此二进制，Python 运行时已移除。
+本目录是 P-Memory 的完整 Go 实现（`1.0.0-go`，schema `6`，protocol `1.5`，31 个 MCP 工具）。生产与开发均只运行此二进制，Python 运行时已移除。
 
 ## 模块
 

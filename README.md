@@ -2,7 +2,7 @@
 
 跨 AI 个人长期记忆服务。发行版就是一个二进制，没有额外脚本；下载后零参数即可启动并自动初始化。
 
-- 当前版本：`0.6.2-go`（协议 `1.5`，schema `6`，31 个 MCP 工具）
+- 当前版本：`1.0.0-go`（协议 `1.5`，schema `6`，31 个 MCP 工具）
 - 服务地址：`http://127.0.0.1:8787/`（默认仅本机监听）
 - 健康检查：`GET /healthz`（无需 Key，不返回记忆数据）
 - Release：Windows / Linux amd64 / Linux arm64，均带 `checksums.txt`
@@ -170,6 +170,28 @@ REST：`GET /api/instructions`、`GET /api/instructions/{doc_key}`、`PUT /api/i
 .\pmemory-go.exe service verify-backup --file .\backups\<file>.sqlite3.enc
 .\pmemory-go.exe service restore-backup --file .\backups\<file>.sqlite3.enc
 ```
+
+### 开机自启动
+
+Windows（写入当前用户的启动文件夹，无需管理员权限）：
+
+```powershell
+.\pmemory-go.exe service autostart on     # 开启
+.\pmemory-go.exe service autostart status  # 查看
+.\pmemory-go.exe service autostart off    # 关闭
+```
+
+开启后会在 `启动文件夹` 下生成 `P-Memory.cmd`，登录时自动执行 `service start`。
+
+Linux：安装脚本已执行 `systemctl enable pmemory`，用 `systemctl status pmemory` 查看。
+
+### 恢复备份
+
+```powershell
+.\pmemory-go.exe service restore-backup --file .\backups\<file>.sqlite3.enc --confirm-phrase "RESTORE OVERWRITE"
+```
+
+`--confirm-phrase` 必须精确等于 `RESTORE OVERWRITE`，否则拒绝覆盖。恢复前会自动生成 `pre-restore-*.sqlite3` 安全备份。
 
 ## 备份与恢复
 
