@@ -164,8 +164,13 @@ func main() {
 			logger.Error("create run directory failed", "error", err)
 			os.Exit(2)
 		}
-		if err := os.WriteFile(filepath.Join(root, "run", "server.pid"), []byte(fmt.Sprintf("%d\n", os.Getpid())), 0o600); err != nil {
+		pidContent := fmt.Sprintf("%d\n%s\n", os.Getpid(), settings.Addr)
+		if err := os.WriteFile(filepath.Join(root, "run", "server.pid"), []byte(pidContent), 0o600); err != nil {
 			logger.Error("write server pid failed", "error", err)
+			os.Exit(2)
+		}
+		if err := os.WriteFile(filepath.Join(root, "run", "server.addr"), []byte(settings.Addr), 0o600); err != nil {
+			logger.Error("write server addr failed", "error", err)
 			os.Exit(2)
 		}
 	}

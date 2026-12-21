@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 )
 
 func runService(args []string) int {
@@ -37,7 +38,11 @@ func runService(args []string) int {
 }
 
 func runServiceStart(executable string) int {
-	process, err := os.StartProcess(executable, []string{executable}, &os.ProcAttr{
+	arguments := []string{executable}
+	if addr := lastUsedAddr(executableRoot()); addr != "" {
+		arguments = []string{executable, "--addr", addr}
+	}
+	process, err := os.StartProcess(executable, arguments, &os.ProcAttr{
 		Files: []*os.File{os.Stdin, os.Stdout, os.Stderr},
 	})
 	if err != nil {
@@ -72,7 +77,7 @@ func runServiceStop(root string) int {
 }
 
 func runServiceStatus(root string) int {
-	response, err := http.Get("http://127.0.0.1:8787/healthz")
+	response, err := http.Get("http://" + serviceAddr(root) + "/healthz")
 	if err != nil {
 		fmt.Println("status=stopped")
 		return 1
@@ -87,6 +92,28 @@ func runServiceStatus(root string) int {
 	raw, _ := json.Marshal(payload)
 	fmt.Println(string(raw))
 	return 0
+}
+
+// lastUsedAddr returns the listen address recorded by the previous run so
+// that a restarted service keeps the same port.
+func lastUsedAddr(root string) string {
+	raw, err := os.ReadFile(filepath.Join(root, "run", "server.addr"))
+	if err != nil {
+		return ""
+	}
+	addr := strings.TrimSpace(string(raw))
+	if addr == "" || !strings.Contains(addr, ":") {
+		return ""
+	}
+	return addr
+}
+
+// serviceAddr returns the address the service is expected to listen on.
+func serviceAddr(root string) string {
+	if addr := lastUsedAddr(root); addr != "" {
+		return addr
+	}
+	return "127.0.0.1:8787"
 }
 
 func runServiceBackup(executable, command string, args []string) int {
