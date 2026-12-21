@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/HTryone/P-Memory/go/internal/backup"
+	"github.com/HTryone/P-Memory/go/internal/version"
 )
 
 func (handler *Handler) backupOptions() backup.Options {
@@ -31,7 +32,7 @@ func (handler *Handler) backupOptions() backup.Options {
 	}
 	return backup.Options{
 		DBPath: dbPath, BackupDir: backupDir, KeyFile: backupKey, Retention: retention,
-		SchemaVersion: 6, SystemVersion: "0.6.0-go",
+		SchemaVersion: version.SchemaVersion, SystemVersion: version.Version,
 	}
 }
 

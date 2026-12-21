@@ -17,6 +17,7 @@ import (
 	"modernc.org/sqlite"
 
 	"github.com/HTryone/P-Memory/go/internal/fernet"
+	"github.com/HTryone/P-Memory/go/internal/version"
 )
 
 type Options struct {
@@ -109,7 +110,7 @@ func Create(ctx context.Context, db *sql.DB, options Options) (map[string]any, e
 		options.SchemaVersion = 6
 	}
 	if options.SystemVersion == "" {
-		options.SystemVersion = "0.6.0-go"
+		options.SystemVersion = version.Version
 	}
 	if err := os.MkdirAll(options.BackupDir, 0o700); err != nil {
 		return nil, err

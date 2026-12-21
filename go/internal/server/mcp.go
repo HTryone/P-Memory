@@ -7,12 +7,13 @@ import (
 	"strings"
 
 	memstore "github.com/HTryone/P-Memory/go/internal/store"
+	"github.com/HTryone/P-Memory/go/internal/version"
 )
 
 const (
 	mcpProtocolVersion       = "2025-06-18"
 	mcpServerName            = "pmemory"
-	mcpServiceVersion        = "0.6.0-go"
+	mcpServiceVersion        = version.Version
 	mcpNotificationAccepted  = "notifications/initialized"
 	mcpJSONRPCMethodNotFound = -32601
 )

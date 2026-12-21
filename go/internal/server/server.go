@@ -22,6 +22,7 @@ import (
 	"github.com/HTryone/P-Memory/go/internal/config"
 	"github.com/HTryone/P-Memory/go/internal/keys"
 	memstore "github.com/HTryone/P-Memory/go/internal/store"
+	"github.com/HTryone/P-Memory/go/internal/version"
 )
 
 type Handler struct {
@@ -756,7 +757,7 @@ func (handler *Handler) handleHealth(writer http.ResponseWriter) {
 	writeJSON(writer, http.StatusOK, map[string]any{
 		"status":         "ok",
 		"service":        "P-Memory",
-		"version":        "0.6.0-go",
+		"version":        version.Version,
 		"mode":           mode,
 		"storage":        "sqlite",
 		"vector_mode":    string(handler.settings.Vector.Mode),
@@ -772,9 +773,9 @@ func (handler *Handler) handleProtocol(writer http.ResponseWriter) {
 	writeJSON(writer, http.StatusOK, map[string]any{
 		"system":           "P-Memory",
 		"component":        mode,
-		"version":          "0.6.0-go",
-		"protocol_version": "1.5",
-		"schema_version":   "6",
+		"version":          version.Version,
+		"protocol_version": version.ProtocolVersion,
+		"schema_version":   strconv.Itoa(version.SchemaVersion),
 		"compatibility":    "native Go SQLite store",
 		"tools":            mcpToolDefinitions(),
 	})
@@ -859,7 +860,7 @@ func migrationPlan() map[string]any {
 
 func writeJSON(writer http.ResponseWriter, status int, payload any) {
 	writer.Header().Set("Content-Type", "application/json; charset=utf-8")
-	writer.Header().Set("X-PMemory-Version", "0.6.0-go")
+	writer.Header().Set("X-PMemory-Version", version.Version)
 	writer.WriteHeader(status)
 	encoder := json.NewEncoder(writer)
 	encoder.SetEscapeHTML(false)

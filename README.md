@@ -2,7 +2,7 @@
 
 跨 AI 个人长期记忆服务。发行版就是一个二进制，没有额外脚本；下载后零参数即可启动并自动初始化。
 
-- 当前版本：`0.6.0-go`（协议 `1.5`，schema `6`，31 个 MCP 工具）
+- 当前版本：`0.6.1-go`（协议 `1.5`，schema `6`，31 个 MCP 工具）
 - 服务地址：`http://127.0.0.1:8787/`（默认仅本机监听）
 - 健康检查：`GET /healthz`（无需 Key，不返回记忆数据）
 - Release：Windows / Linux amd64 / Linux arm64，均带 `checksums.txt`
@@ -135,6 +135,7 @@ REST：`GET /api/instructions`、`GET /api/instructions/{doc_key}`、`PUT /api/i
 ## 服务管理
 
 ```powershell
+.\pmemory-go.exe version
 .\pmemory-go.exe service start
 .\pmemory-go.exe service stop
 .\pmemory-go.exe service status

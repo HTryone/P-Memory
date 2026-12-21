@@ -12,6 +12,7 @@ import (
 
 	"github.com/HTryone/P-Memory/go/internal/backup"
 	memstore "github.com/HTryone/P-Memory/go/internal/store"
+	"github.com/HTryone/P-Memory/go/internal/version"
 )
 
 func printJSON(payload any) {
@@ -42,7 +43,7 @@ func backupCLIOptions(flags *flag.FlagSet, args []string) (backup.Options, strin
 		DBPath:    filepath.Join(resolvedRoot, "data", "pmemory.sqlite3"),
 		BackupDir: filepath.Join(resolvedRoot, "backups"),
 		KeyFile:   filepath.Join(resolvedRoot, ".secrets", "backup.key"),
-		Retention: 30, SchemaVersion: 6, SystemVersion: "0.6.0-go",
+		Retention: 30, SchemaVersion: version.SchemaVersion, SystemVersion: version.Version,
 	}
 	if strings.TrimSpace(*dbPath) != "" {
 		options.DBPath = *dbPath

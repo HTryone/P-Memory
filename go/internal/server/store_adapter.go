@@ -9,6 +9,7 @@ import (
 	"time"
 
 	memstore "github.com/HTryone/P-Memory/go/internal/store"
+	"github.com/HTryone/P-Memory/go/internal/version"
 )
 
 type StoreAdapter struct {
@@ -284,7 +285,7 @@ func (adapter *StoreAdapter) Bootstrap(_ context.Context, payload map[string]any
 		return nil, err
 	}
 	result["system"] = "P-Memory"
-	result["system_version"] = "0.6.0-go"
+	result["system_version"] = version.Version
 	result["memory_protocol_version"] = "1.5"
 	result["library_id"] = "library_personal_001"
 	result["library_name"] = "Personal Memory Library"
@@ -422,7 +423,7 @@ func hydrateInstructionDoc(doc map[string]any, clientID string) map[string]any {
 	return map[string]any{
 		"doc_key": docKey, "title": doc["title"], "format": doc["format"],
 		"version": doc["version"], "checksum": doc["checksum"], "updated_at": doc["updated_at"],
-		"client_id": clientID, "system_version": "0.6.0-go",
+		"client_id": clientID, "system_version": version.Version,
 		"default_loaded": docKey == "global-memory",
 		"template":       template,
 		"text":           strings.ReplaceAll(template, "{{client_id}}", clientID),

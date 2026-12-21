@@ -16,11 +16,15 @@ import (
 	"github.com/HTryone/P-Memory/go/internal/config"
 	"github.com/HTryone/P-Memory/go/internal/server"
 	memstore "github.com/HTryone/P-Memory/go/internal/store"
+	"github.com/HTryone/P-Memory/go/internal/version"
 )
 
 func main() {
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
+		case "version", "--version", "-version":
+			fmt.Println(version.Version)
+			return
 		case "install-client":
 			os.Exit(runInstallClient(os.Args[2:]))
 		case "mcp-stdio":
