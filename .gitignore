@@ -1,17 +1,25 @@
-__pycache__/
-*.py[cod]
-.venv/
-venv/
-.pytest_cache/
-
 .env
 .secrets/
 data/
 backups/
 logs/
 run/
-
+dist/
+reports/
+tmp/
 _research/
+bin/
+dist/
+
+# Go caches and generated binaries
+go/.gocache/
+go/.gotmp/
+go/.gopath/
+go/dist/
+go/logs/
+go/run/
+go/testdata/smoke.sqlite3
+*.exe
 
 *.sqlite3
 *.sqlite3-wal

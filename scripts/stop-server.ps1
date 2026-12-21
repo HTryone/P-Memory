@@ -3,12 +3,12 @@ $root = Split-Path -Parent $PSScriptRoot
 $port = if ($env:PMEMORY_PORT) { [int]$env:PMEMORY_PORT } else { 8787 }
 $stopped = @()
 
-$pidFile = Join-Path $root 'run\server.pid'
+$pidFile = Join-Path $root 'dist\run\server.pid'
 if (Test-Path -LiteralPath $pidFile) {
     $pidValue = Get-Content -LiteralPath $pidFile -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($pidValue -match '^\d+$') {
         $proc = Get-Process -Id ([int]$pidValue) -ErrorAction SilentlyContinue
-        if ($proc -and $proc.ProcessName -match '^python') {
+        if ($proc -and $proc.ProcessName -match '^pmemory-go$') {
             Stop-Process -Id $proc.Id -Force
             $stopped += $proc.Id
         }
@@ -22,7 +22,7 @@ foreach ($line in $lines) {
         $owningPid = [int]$Matches[1]
         if ($owningPid -eq $PID -or $stopped -contains $owningPid) { continue }
         $proc = Get-Process -Id $owningPid -ErrorAction SilentlyContinue
-        if ($proc -and $proc.ProcessName -match '^python') {
+        if ($proc -and $proc.ProcessName -match '^pmemory-go$') {
             Stop-Process -Id $owningPid -Force
             $stopped += $owningPid
         }

@@ -7,4 +7,6 @@ if ([System.IO.Path]::IsPathRooted($File)) {
 }
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location -LiteralPath $root
-python -m pmemory.cli backup verify --file $resolved
+$exe = Join-Path $root 'dist\pmemory-go.exe'
+& $exe backup verify --root $root --file $resolved --backup-dir (Join-Path $root 'dist\backups') --backup-key (Join-Path $root 'dist\.secrets\backup.key')
+exit $LASTEXITCODE

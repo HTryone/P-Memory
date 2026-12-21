@@ -1,12 +1,15 @@
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location -LiteralPath $root
-$env:PYTHONDONTWRITEBYTECODE = '1'
-New-Item -ItemType Directory -Force -Path (Join-Path $root 'logs'), (Join-Path $root 'run') | Out-Null
+New-Item -ItemType Directory -Force -Path `
+    (Join-Path $root 'dist\data'), `
+    (Join-Path $root 'dist\backups'), `
+    (Join-Path $root 'dist\.secrets'), `
+    (Join-Path $root 'dist\logs'), `
+    (Join-Path $root 'dist\run') | Out-Null
 
 $port = if ($env:PMEMORY_PORT) { [int]$env:PMEMORY_PORT } else { 8787 }
 $listenHost = if ($env:PMEMORY_HOST) { $env:PMEMORY_HOST } else { '127.0.0.1' }
-$scheme = if ($env:PMEMORY_TLS_CERTFILE -and $env:PMEMORY_TLS_KEYFILE) { 'https' } else { 'http' }
 $probeHost = if ($listenHost -in @('0.0.0.0', '::')) { '127.0.0.1' } else { $listenHost }
 
 $existing = Get-NetTCPConnection -State Listen -LocalPort $port -ErrorAction SilentlyContinue
@@ -14,32 +17,44 @@ if ($existing) {
     Write-Output "already_listening port=$port pid=$($existing[0].OwningProcess)"
     exit 0
 }
-$netstatLines = netstat -ano | Select-String -Pattern 'LISTENING\s+(\d+)\s*$' | Where-Object { $_ -match "[:.]$port\s" }
-if ($netstatLines) {
-    Write-Output "already_listening port=$port"
-    exit 0
+
+$exe = Join-Path $root 'dist\pmemory-go.exe'
+if (-not (Test-Path -LiteralPath $exe)) {
+    Write-Output "start_failed missing_binary=$exe"
+    exit 1
 }
+$db = if ($env:PMEMORY_DB) { $env:PMEMORY_DB } else { Join-Path $root 'dist\data\pmemory.sqlite3' }
+$dataDir = if ($env:PMEMORY_DATA_DIR) { $env:PMEMORY_DATA_DIR } else { Join-Path $root 'dist\data' }
+$backupDir = if ($env:PMEMORY_BACKUP_DIR) { $env:PMEMORY_BACKUP_DIR } else { Join-Path $root 'dist\backups' }
+$backupKey = if ($env:PMEMORY_BACKUP_KEY) { $env:PMEMORY_BACKUP_KEY } else { Join-Path $root 'dist\.secrets\backup.key' }
+$issuedKeys = Join-Path $root 'dist\.secrets\issued-keys.json'
+$credentialsKey = Join-Path $root 'dist\.secrets\credentials.key'
+$keyFile = Join-Path $root 'dist\.secrets\client-keys.txt'
 
-$python = if ($env:PMEMORY_PYTHON) { $env:PMEMORY_PYTHON } else { 'python' }
-$outLog = Join-Path $root 'logs\server.out.log'
-$errLog = Join-Path $root 'logs\server.err.log'
-$stdinFile = Join-Path $root 'run\server.stdin'
-if (-not (Test-Path -LiteralPath $stdinFile)) { New-Item -ItemType File -Path $stdinFile | Out-Null }
-$process = Start-Process -FilePath $python -ArgumentList '-m', 'pmemory.server' `
-    -WorkingDirectory $root -RedirectStandardInput $stdinFile `
-    -RedirectStandardOutput $outLog -RedirectStandardError $errLog `
+$outLog = Join-Path $root 'dist\logs\server.out.log'
+$errLog = Join-Path $root 'dist\logs\server.err.log'
+$arguments = @(
+    '--addr', "${listenHost}:${port}",
+    '--db', $db,
+    '--writable-db',
+    '--issued-keys', $issuedKeys,
+    '--credentials-key', $credentialsKey,
+    '--data-dir', $dataDir,
+    '--backup-dir', $backupDir,
+    '--backup-key', $backupKey
+)
+$process = Start-Process -FilePath $exe -ArgumentList $arguments `
+    -WorkingDirectory $root -RedirectStandardOutput $outLog -RedirectStandardError $errLog `
     -WindowStyle Hidden -PassThru
-Set-Content -LiteralPath (Join-Path $root 'run\server.pid') -Value $process.Id -Encoding ascii
+Set-Content -LiteralPath (Join-Path $root 'dist\run\server.pid') -Value $process.Id -Encoding ascii
 
-$healthUrl = "${scheme}://${probeHost}:${port}/healthz"
+$healthUrl = "http://${probeHost}:${port}/healthz"
 $ready = $false
 for ($i = 0; $i -lt 60; $i++) {
-    Start-Sleep -Milliseconds 500
+    Start-Sleep -Milliseconds 250
     if ($process.HasExited) { break }
     try {
-        $request = @{ Uri = $healthUrl; TimeoutSec = 2; ErrorAction = 'Stop' }
-        if ($scheme -eq 'https') { $request['SkipCertificateCheck'] = $true }
-        $response = Invoke-RestMethod @request
+        $response = Invoke-RestMethod -Uri $healthUrl -TimeoutSec 2 -ErrorAction Stop
         if ($response.status -eq 'ok') { $ready = $true; break }
     } catch { }
 }
@@ -48,29 +63,27 @@ if (-not $ready) {
     if (Test-Path $errLog) { Get-Content -LiteralPath $errLog -Tail 20 }
     exit 1
 }
-$baseUrl = "${scheme}://${probeHost}:${port}"
+
+$baseUrl = "http://${probeHost}:${port}"
 $globalSync = 'skipped'
 $exitCode = 0
 if ($env:PMEMORY_SKIP_GLOBAL_SYNC -ne '1') {
-    $installer = Join-Path $root 'scripts\install-client-instructions.py'
-    if (Test-Path -LiteralPath $installer) {
-        $previousErrorAction = $ErrorActionPreference
-        $syncCode = 1
-        try {
-            $ErrorActionPreference = 'Continue'
-            $syncOutput = & $python $installer --url $baseUrl --sync-known --provision-key 2>&1
-            $syncCode = $LASTEXITCODE
-        } finally {
-            $ErrorActionPreference = $previousErrorAction
-        }
-        $syncLog = Join-Path $root 'logs\client-instructions-sync.log'
-        $syncOutput | Set-Content -LiteralPath $syncLog -Encoding utf8
-        if ($syncCode -eq 0) {
-            $globalSync = 'ok'
-        } else {
-            $globalSync = "failed(code=$syncCode)"
-            $exitCode = $syncCode
-        }
+    $syncCode = 1
+    $previousErrorAction = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        $syncOutput = & $exe install-client --sync-known --provision-key --url $baseUrl --key-file $keyFile 2>&1
+        $syncCode = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $previousErrorAction
+    }
+    $syncLog = Join-Path $root 'dist\logs\client-instructions-sync.log'
+    $syncOutput | Set-Content -LiteralPath $syncLog -Encoding utf8
+    if ($syncCode -eq 0) {
+        $globalSync = 'ok'
+    } else {
+        $globalSync = "failed(code=$syncCode)"
+        $exitCode = $syncCode
     }
 }
 Write-Output "started pid=$($process.Id) url=${baseUrl}/ global_sync=$globalSync"

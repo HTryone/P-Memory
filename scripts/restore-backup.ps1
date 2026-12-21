@@ -3,7 +3,11 @@ param(
     [string]$ConfirmPhrase = 'RESTORE OVERWRITE'
 )
 $ErrorActionPreference = 'Stop'
-$resolved = [System.IO.Path]::GetFullPath($File, (Get-Location).Path)
+if ([System.IO.Path]::IsPathRooted($File)) {
+    $resolved = [System.IO.Path]::GetFullPath($File)
+} else {
+    $resolved = [System.IO.Path]::GetFullPath((Join-Path (Get-Location).Path $File))
+}
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location -LiteralPath $root
 $port = if ($env:PMEMORY_PORT) { [int]$env:PMEMORY_PORT } else { 8787 }
@@ -11,4 +15,6 @@ $listening = netstat -ano | Select-String -Pattern 'LISTENING\s+(\d+)\s*$' | Whe
 if ($listening) {
     throw "P-Memory is listening on port $port. Run scripts\stop-server.ps1 first, or use the HTTP endpoint POST /api/backup/restore."
 }
-python -m pmemory.cli backup restore --file $resolved --confirm-phrase $ConfirmPhrase
+$exe = Join-Path $root 'dist\pmemory-go.exe'
+& $exe backup restore --root $root --file $resolved --confirm-phrase $ConfirmPhrase --db (Join-Path $root 'dist\data\pmemory.sqlite3') --backup-dir (Join-Path $root 'dist\backups') --backup-key (Join-Path $root 'dist\.secrets\backup.key')
+exit $LASTEXITCODE
