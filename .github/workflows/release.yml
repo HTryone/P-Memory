@@ -28,6 +28,7 @@ jobs:
         run: |
           VERSION="${{ inputs.version || github.ref_name }}"
           VERSION="${VERSION#v}"
+          echo "Building version ${VERSION}"
           mkdir -p ../bin
           build_target() {
             goos="$1"
@@ -35,7 +36,9 @@ jobs:
             suffix=""
             if [ "$goos" = "windows" ]; then suffix=".exe"; fi
             output="../bin/pmemory-go-${VERSION}-${goos}-${goarch}${suffix}"
-            GOOS="$goos" GOARCH="$goarch" CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o "$output" ./cmd/pmemory
+            GOOS="$goos" GOARCH="$goarch" CGO_ENABLED=0 go build -trimpath \
+              -ldflags "-s -w -X github.com/HTryone/P-Memory/go/internal/version.Version=${VERSION}" \
+              -o "$output" ./cmd/pmemory
           }
           build_target windows amd64
           build_target linux amd64

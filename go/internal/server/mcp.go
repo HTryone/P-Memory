@@ -13,10 +13,11 @@ import (
 const (
 	mcpProtocolVersion       = "2025-06-18"
 	mcpServerName            = "pmemory"
-	mcpServiceVersion        = version.Version
 	mcpNotificationAccepted  = "notifications/initialized"
 	mcpJSONRPCMethodNotFound = -32601
 )
+
+var mcpServiceVersion = version.Version
 
 type mcpToolSpec struct {
 	Name        string
