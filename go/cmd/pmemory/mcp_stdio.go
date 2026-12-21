@@ -160,22 +160,3 @@ func firstEnv(names ...string) string {
 	}
 	return ""
 }
-
-func executableRoot() string {
-	if value := strings.TrimSpace(os.Getenv("PMEMORY_HOME")); value != "" {
-		return value
-	}
-	if executable, err := os.Executable(); err == nil {
-		dir := filepath.Dir(executable)
-		if strings.EqualFold(filepath.Base(dir), "bin") {
-			return filepath.Dir(dir)
-		}
-		if info, statErr := os.Stat(filepath.Join(dir, "data")); statErr == nil && info.IsDir() {
-			return dir
-		}
-	}
-	if cwd, err := os.Getwd(); err == nil {
-		return cwd
-	}
-	return "."
-}

@@ -27,6 +27,8 @@ func main() {
 			os.Exit(runMCPStdio(os.Args[2:]))
 		case "backup":
 			os.Exit(runBackupCLI(os.Args[2:]))
+		case "service":
+			os.Exit(runService(os.Args[2:]))
 		}
 	}
 	configPath := flag.String("config", "", "optional path to the Go migration config file")
@@ -42,6 +44,24 @@ func main() {
 	backupRetention := flag.Int("backup-retention", 0, "number of encrypted backups to keep")
 	writableDB := flag.Bool("writable-db", false, "open native SQLite database in writable mode")
 	flag.Parse()
+
+	if *dbPath == "" && *dataDir == "" && *configPath == "" &&
+		os.Getenv("PMEMORY_DATA_DIR") == "" && os.Getenv("PMEMORY_DB") == "" {
+		root := executableRoot()
+		*dbPath = filepath.Join(root, "data", "pmemory.sqlite3")
+		*writableDB = true
+		*dataDir = filepath.Join(root, "data")
+		*backupDir = filepath.Join(root, "backups")
+		*backupKey = filepath.Join(root, ".secrets", "backup.key")
+		*issuedKeys = filepath.Join(root, ".secrets", "issued-keys.json")
+		*credentialsKey = filepath.Join(root, ".secrets", "credentials.key")
+	}
+	if *dbPath != "" && *writableDB {
+		if err := memstore.EnsureSchema(config.ResolvePath(*dbPath)); err != nil {
+			fmt.Fprintln(os.Stderr, "initialize database failed:", err)
+			os.Exit(2)
+		}
+	}
 
 	settings, err := config.Load(*configPath)
 	if err != nil {
@@ -110,10 +130,40 @@ func main() {
 		if settings.IssuedKeysFile == "" {
 			settings.IssuedKeysFile = filepath.Join(root, ".secrets", "issued-keys.json")
 		}
+		if err := os.MkdirAll(resolvedDataDir, 0o700); err != nil {
+			logger.Error("create data directory failed", "error", err)
+			os.Exit(2)
+		}
+		if err := os.MkdirAll(filepath.Dir(resolvedBackupKey), 0o700); err != nil {
+			logger.Error("create secrets directory failed", "error", err)
+			os.Exit(2)
+		}
+		if err := os.MkdirAll(resolvedBackupDir, 0o700); err != nil {
+			logger.Error("create backup directory failed", "error", err)
+			os.Exit(2)
+		}
 		nativeStore.ConfigureRuntime(resolvedDataDir, resolvedBackupDir, resolvedBackupKey,
 			settings.BackupRetention, resolvedCredentialsKey)
 		handler = server.NewWithStore(settings, logger, server.NewStoreAdapter(nativeStore))
 		logger.Info("native store enabled", "db", resolvedDB, "writable", *writableDB)
+		if settings.IssuedKeysFile != "" && *writableDB {
+			keyFile, keyID, created, err := ensureInitialKey(settings.IssuedKeysFile)
+			if err != nil {
+				logger.Error("initial key setup failed", "error", err)
+				os.Exit(2)
+			}
+			if created {
+				logger.Info("initial admin key ready", "key_file", keyFile, "key_id", keyID)
+			}
+		}
+		if err := os.MkdirAll(filepath.Join(root, "run"), 0o700); err != nil {
+			logger.Error("create run directory failed", "error", err)
+			os.Exit(2)
+		}
+		if err := os.WriteFile(filepath.Join(root, "run", "server.pid"), []byte(fmt.Sprintf("%d\n", os.Getpid())), 0o600); err != nil {
+			logger.Error("write server pid failed", "error", err)
+			os.Exit(2)
+		}
 	}
 	httpServer := &http.Server{
 		Addr:              settings.Addr,
@@ -138,8 +188,10 @@ func main() {
 	logger.Info("P-Memory Go server starting", "addr", settings.Addr)
 	err = httpServer.ListenAndServe()
 	if err != nil && !errors.Is(err, http.ErrServerClosed) {
+		_ = os.Remove(filepath.Join(filepath.Dir(config.ResolvePath(*dbPath)), "run", "server.pid"))
 		logger.Error("server stopped", "error", err)
 		os.Exit(1)
 	}
+	_ = os.Remove(filepath.Join(filepath.Dir(config.ResolvePath(*dbPath)), "run", "server.pid"))
 	logger.Info("P-Memory Go server stopped")
 }

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -76,6 +77,34 @@ func CreateSchema(path string) error {
 	defer db.Close()
 	_, err = db.Exec(schemaSQL)
 	return err
+}
+
+func EnsureSchema(path string) error {
+	directory := filepath.Dir(path)
+	if err := os.MkdirAll(directory, 0o700); err != nil {
+		return err
+	}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	if _, err := db.Exec(schemaSQL); err != nil {
+		return err
+	}
+	seedStatements := []string{
+		`INSERT INTO meta(key, value) VALUES ('schema_version', '6')
+			ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+		`INSERT INTO meta(key, value)
+			SELECT 'initialized_at', strftime('%Y-%m-%dT%H:%M:%SZ','now')
+			WHERE NOT EXISTS (SELECT 1 FROM meta WHERE key = 'initialized_at')`,
+	}
+	for _, statement := range seedStatements {
+		if _, err := db.Exec(statement); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func Open(path string, readOnly bool) (*Store, error) {
