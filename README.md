@@ -33,6 +33,14 @@
 ./pmemory-go-<version>-linux-amd64
 ```
 
+服务器一键安装（systemd 服务，装到 `/opt/pmemory`）：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/HTryone/P-Memory/main/deploy/install-server.sh | bash
+```
+
+脚本会自动识别 CPU 架构、下载对应二进制、校验 SHA-256、写入 systemd unit 并启动服务。常用变量：`PMEMORY_VERSION`、`PMEMORY_PREFIX`、`PMEMORY_PORT`、`PMEMORY_SERVICE`。
+
 零参数会：
 
 - 创建 `data\pmemory.sqlite3` 并初始化 schema `6`
@@ -41,6 +49,25 @@
 - 生成本机 Key 文件 `client-keys.txt`
 - 写入 `run\server.pid`
 - 监听 `127.0.0.1:8787`
+
+运行目录结构（二进制同级自动生成，Linux 用 `/`）：
+
+```
+pmemory-go.exe              # 发行版就这一个二进制
+├── data/
+│   └── pmemory.sqlite3     # 记忆库（唯一事实源）
+├── .secrets/               # 权限 700，切勿提交或外传
+│   ├── client-keys.txt     # 本机各客户端 Key
+│   ├── issued-keys.json    # 已签发 Key 登记
+│   ├── credentials.key     # 凭据加密密钥
+│   └── backup.key          # 备份加密密钥
+├── backups/                # 加密备份（.sqlite3.enc）
+├── logs/                   # 运行日志
+└── run/
+    └── server.pid          # 进程号，供 service stop 使用
+```
+
+备份里不含 `.secrets\`，密钥必须单独离线保管。
 
 ## 密钥与权限
 
