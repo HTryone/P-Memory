@@ -181,7 +181,7 @@ Windows（写入当前用户的启动文件夹，无需管理员权限）：
 .\pmemory-go.exe service autostart off    # 关闭
 ```
 
-开启后会在 `启动文件夹` 下生成 `P-Memory.cmd`，登录时自动执行 `service start`。
+开启后会在 `启动文件夹` 下生成 `P-Memory.vbs`（wscript 静默运行，无黑窗），登录时自动执行 `service start`。
 
 Linux：安装脚本已执行 `systemctl enable pmemory`，用 `systemctl status pmemory` 查看。
 
