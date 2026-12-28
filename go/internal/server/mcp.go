@@ -46,6 +46,8 @@ func mcpToolSpecs() []mcpToolSpec {
 			Schema: map[string]any{
 				"type": "object", "properties": withWorkspace(map[string]any{
 					"domain":        map[string]any{"type": "string"},
+					"profile":       map[string]any{"type": "string", "enum": []string{"lite", "full"}},
+					"lite":          map[string]any{"type": "boolean"},
 					"compact_limit": map[string]any{"type": "integer", "minimum": 1, "maximum": 100},
 				}),
 				"additionalProperties": false,
@@ -406,16 +408,55 @@ func mcpToolDefinitions() []map[string]any {
 	specs := mcpToolSpecs()
 	definitions := make([]map[string]any, 0, len(specs))
 	for _, spec := range specs {
+		rest := mcpRESTEndpoints[spec.Name]
 		definitions = append(definitions, map[string]any{
 			"name": spec.Name, "description": spec.Description,
 			"inputSchema": spec.Schema,
+			"rest":        rest,
 			"annotations": map[string]any{
 				"readOnlyHint": spec.Permission == "read", "destructiveHint": false,
 				"idempotentHint": spec.Permission == "read", "openWorldHint": false,
+				"rest_endpoint":  rest,
 			},
 		})
 	}
 	return definitions
+}
+
+// mcpRESTEndpoints is the single source of truth for MCP tool <-> REST endpoint
+// correspondence, exposed in bootstrap.tools, tools/list and GET /api/mcp-rest-map.
+var mcpRESTEndpoints = map[string]string{
+	"memory_bootstrap":           "GET /api/bootstrap",
+	"memory_register_client":     "POST /api/clients/register",
+	"memory_bind_workspace":      "POST /api/workspaces/bind",
+	"memory_get_scope":           "GET /api/scope",
+	"memory_search":              "GET|POST /api/search",
+	"memory_get":                 "GET /api/memories/{memory_id}",
+	"memory_get_detail":          "GET /api/memories/{memory_id}/detail",
+	"memory_get_source":          "GET /api/sources/{source_id}",
+	"memory_get_recent":          "GET /api/memories",
+	"memory_history":             "GET /api/memories/{memory_id}/history",
+	"memory_closeout_timeline":   "GET /api/closeouts",
+	"memory_health":              "GET /api/health",
+	"memory_list_vocabulary":     "GET /api/vocabulary",
+	"memory_get_instruction":     "GET /api/instructions/{doc_key}",
+	"memory_create_credential":   "POST /api/credentials",
+	"memory_list_credentials":    "GET /api/credentials",
+	"memory_get_credential":      "GET /api/credentials/{secret_id}",
+	"memory_reveal_credential":   "POST /api/credentials/{secret_id}/reveal",
+	"memory_rotate_credential":   "POST /api/credentials/{secret_id}/rotate",
+	"memory_forget_credential":   "DELETE /api/credentials/{secret_id}",
+	"memory_scan_credentials":    "POST /api/credentials/scan",
+	"memory_migrate_credentials": "POST /api/credentials/migrate",
+	"memory_add_candidate":       "POST /api/memories/candidates",
+	"memory_propose_term":        "POST /api/vocabulary/proposals",
+	"memory_update":              "PUT /api/memories/{memory_id}",
+	"memory_reclassify":          "POST /api/memories/{memory_id}/reclassify",
+	"memory_merge":               "POST /api/memories/merge",
+	"memory_maintenance":         "GET /api/maintenance/status; POST /api/maintenance/{action}",
+	"memory_archive":             "POST /api/memories/{memory_id}/archive",
+	"memory_restore":             "POST /api/memories/{memory_id}/restore",
+	"memory_review_term":         "POST /api/vocabulary/terms/{term_id}/{action}",
 }
 
 func mcpReadRules() []string {
@@ -566,6 +607,13 @@ func (handler *Handler) callMCPTool(request *http.Request, principal Principal, 
 		arguments["client_id"] = firstNonEmpty(stringValue(arguments["client_id"]), stringValue(request.Header.Get("X-Client-Id")), principal.ClientID)
 		arguments["service_url"] = requestBaseURL(request)
 		arguments["domains"] = scope.VisibleDomains
+		arguments["client_keys_file"] = defaultClientKeysFile(handler.settings.IssuedKeysFile)
+		lite := strings.EqualFold(stringValue(arguments["profile"]), "lite") || boolValue(arguments["lite"])
+		if lite {
+			arguments["compact_limit"] = 5
+			arguments["compact_max_bytes"] = 2000
+			arguments["vocab_max_bytes"] = 1
+		}
 		result, err := handler.store.Bootstrap(ctx, arguments)
 		if err != nil {
 			return nil, err
@@ -573,6 +621,9 @@ func (handler *Handler) callMCPTool(request *http.Request, principal Principal, 
 		result["permissions"] = mcpPermissions(principal)
 		result["client_id"] = arguments["client_id"]
 		result["domain_scope"] = scope.snapshot()
+		if lite {
+			applyBootstrapLite(result)
+		}
 		if permissions, ok := result["permissions"].(map[string]any); ok {
 			permissions["client_id"] = arguments["client_id"]
 		}

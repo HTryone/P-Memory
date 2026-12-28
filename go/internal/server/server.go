@@ -345,7 +345,8 @@ func isNativeReadPath(path string) bool {
 	switch path {
 	case "/api/health", "/api/search", "/api/memories", "/api/closeouts", "/api/vocabulary",
 		"/api/vocabulary/proposals", "/api/bootstrap", "/api/first-read", "/api/scope",
-		"/api/sources", "/api/conflicts", "/api/clients", "/api/audit", "/api/instructions":
+		"/api/sources", "/api/conflicts", "/api/clients", "/api/audit", "/api/instructions",
+		"/api/mcp-rest-map":
 		return true
 	default:
 		return false
@@ -385,6 +386,15 @@ func (handler *Handler) handleNativeRead(writer http.ResponseWriter, request *ht
 	switch {
 	case request.URL.Path == "/api/health":
 		result, err = handler.store.Health(ctx)
+	case request.URL.Path == "/api/mcp-rest-map":
+		mappings := make([]map[string]any, 0, len(mcpRESTEndpoints))
+		for _, spec := range mcpToolSpecs() {
+			mappings = append(mappings, map[string]any{
+				"mcp_tool": spec.Name, "permission": spec.Permission,
+				"rest_endpoint": mcpRESTEndpoints[spec.Name],
+			})
+		}
+		result = map[string]any{"count": len(mappings), "mappings": mappings}
 	case request.URL.Path == "/api/search":
 		workspace := firstNonEmpty(stringValue(searchPayload["workspace"]), query.Get("workspace"))
 		scope, err = handler.scopeFor(writer, request, principal, workspace)
@@ -596,6 +606,12 @@ func (handler *Handler) handleNativeRead(writer http.ResponseWriter, request *ht
 		payload["client_id"] = clientID
 		payload["service_url"] = requestBaseURL(request)
 		payload["client_keys_file"] = defaultClientKeysFile(handler.settings.IssuedKeysFile)
+		lite := strings.EqualFold(query.Get("profile"), "lite") || queryBool(query.Get("lite"))
+		if lite {
+			payload["compact_limit"] = 5
+			payload["compact_max_bytes"] = 2000
+			payload["vocab_max_bytes"] = 1
+		}
 		result, err = handler.store.Bootstrap(ctx, payload)
 		if err == nil {
 			if payload, ok := result.(map[string]any); ok {
@@ -604,6 +620,9 @@ func (handler *Handler) handleNativeRead(writer http.ResponseWriter, request *ht
 				payload["permissions"] = permissions
 				payload["client_id"] = clientID
 				payload["domain_scope"] = scope.snapshot()
+				if lite {
+					applyBootstrapLite(payload)
+				}
 			}
 		}
 	case request.URL.Path == "/api/first-read":

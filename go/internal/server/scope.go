@@ -104,14 +104,18 @@ func (scope *DomainScope) details(requireBind bool) map[string]any {
 		if suggested == "" {
 			suggested = memstore.SuggestWorkspaceDomain(scope.WorkspacePath, nil)
 		}
-		details["suggested_tool"] = "memory_bind_workspace"
-		details["suggested_arguments"] = map[string]any{
+		args := map[string]any{
 			"workspace": scope.WorkspacePath, "domain": suggested, "domain_name": suggested,
 			"domain_description": "Workspace " + scope.WorkspacePath,
 			"reason":             "Bind workspace to its business domain",
 		}
+		details["suggested_tool"] = "memory_bind_workspace"
+		details["suggested_arguments"] = args
+		details["suggested_command"] = fmt.Sprintf(`memory_bind_workspace(workspace=%q, domain=%q)`, scope.WorkspacePath, suggested)
+		details["suggested_rest_command"] = fmt.Sprintf(`POST /api/workspaces/bind {"workspace":%q,"domain":%q}`, scope.WorkspacePath, suggested)
 	} else if requireBind {
 		details["suggested_header"] = "X-P-Memory-Workspace: <URL-encoded absolute workspace path>"
+		details["suggested_command"] = "memory_get_scope(workspace=<absolute cwd>) then POST /api/workspaces/bind"
 	}
 	return details
 }
@@ -140,7 +144,7 @@ func (scope *DomainScope) requireWorkspaceUnbound() error {
 func (scope *DomainScope) requireScope() error {
 	return &storeErrorShape{
 		Code: "DOMAIN_SCOPE_REQUIRED", Status: http.StatusConflict,
-		Message: "A workspace binding or explicit domain is required. Implicit writes to general are no longer allowed.",
+		Message: "A workspace binding or explicit domain is required. Implicit writes to general are no longer allowed; pass domain=\"general\" for cross-project notes, X-P-Memory-Domain, or bind the workspace first.",
 		Details: scope.details(true),
 	}
 }

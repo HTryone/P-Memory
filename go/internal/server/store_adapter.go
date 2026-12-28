@@ -334,23 +334,25 @@ func (adapter *StoreAdapter) Bootstrap(_ context.Context, payload map[string]any
 		}
 		keyFile := stringValue(payload["client_keys_file"])
 		if keyFile == "" {
-			keyFile = `D:\P-Memory\.secrets\client-keys.txt`
+			keyFile = defaultClientKeysFile("")
 		}
 		serviceURL := strings.TrimRight(stringValue(payload["service_url"]), "/")
 		if serviceURL == "" {
 			serviceURL = "http://127.0.0.1:8787"
 		}
 		safeClient := safeClientID(clientID)
-		command := fmt.Sprintf(`"%s" install-client --self-update --provision-key --client-id %s --url "%s" --key-file "%s"`,
-			installer, safeClient, serviceURL, keyFile)
-		fallback := command + ` --target <global-rules-file>`
+		preset, target := globalRulesTarget(clientID)
+		command := fmt.Sprintf(`"%s" install-client --self-update --provision-key --client-id %s --url "%s" --key-file "%s" --target "%s"`,
+			installer, safeClient, serviceURL, keyFile, target)
+		fallback := fmt.Sprintf(`"%s" install-client --self-update --provision-key --client-id <client-id> --url "%s" --key-file "%s" --target <global-rules-file>`,
+			installer, serviceURL, keyFile)
 		result["global_rules_sync"] = map[string]any{
 			"required": true, "mode": "idempotent_self_update",
 			"client_id": clientID, "version": version, "checksum": checksum, "expected_marker": expected,
 			"marker_start": "<!-- P-MEMORY:GLOBAL:START -->",
 			"marker_end":   "<!-- P-MEMORY:GLOBAL:END -->",
 			"installer":    installer, "installer_exists": installerExists,
-			"url": serviceURL, "key_file": keyFile,
+			"url": serviceURL, "key_file": keyFile, "target": target, "preset": preset,
 			"command": command, "fallback_command": fallback,
 			"backup_suffix": ".pmemory.bak",
 			"known_presets": map[string]any{
@@ -406,9 +408,56 @@ func lenInstructionDocs(value any) int {
 
 func defaultClientKeysFile(issuedKeysFile string) string {
 	if strings.TrimSpace(issuedKeysFile) == "" {
-		return `D:\P-Memory\.secrets\client-keys.txt`
+		if executable, err := os.Executable(); err == nil && executable != "" {
+			return filepath.Join(filepath.Dir(executable), ".secrets", "client-keys.txt")
+		}
+		return filepath.Join(".secrets", "client-keys.txt")
 	}
 	return filepath.Join(filepath.Dir(issuedKeysFile), "client-keys.txt")
+}
+
+func knownGlobalRulesTargets() [][2]string {
+	home, _ := os.UserHomeDir()
+	codexHome := stringWithDefault(os.Getenv("CODEX_HOME"), filepath.Join(home, ".codex"))
+	dshHome := stringWithDefault(os.Getenv("DSH_HOME"), filepath.Join(home, ".dsh"))
+	claudeHome := stringWithDefault(os.Getenv("CLAUDE_CONFIG_DIR"), filepath.Join(home, ".claude"))
+	return [][2]string{
+		{"codex-desktop", filepath.Join(codexHome, "AGENTS.md")},
+		{"generic-ai", filepath.Join(dshHome, "AGENTS.md")},
+		{"claude-desktop", filepath.Join(claudeHome, "CLAUDE.md")},
+	}
+}
+
+// globalRulesTarget maps a client ID (including shared identities such as "shared-ai")
+// to a concrete global rules file so global_rules_sync.command is executable as returned.
+func globalRulesTarget(clientID string) (string, string) {
+	cleaned := strings.ToLower(strings.TrimSpace(clientID))
+	switch cleaned {
+	case "codex", "codex-desktop":
+		return knownGlobalRulesTargets()[0][0], knownGlobalRulesTargets()[0][1]
+	case "dsh", "generic-ai":
+		return knownGlobalRulesTargets()[1][0], knownGlobalRulesTargets()[1][1]
+	case "claude", "claude-desktop":
+		return knownGlobalRulesTargets()[2][0], knownGlobalRulesTargets()[2][1]
+	}
+	needle := "--client-id " + cleaned
+	fallbackPreset, fallbackTarget := "", ""
+	for _, item := range knownGlobalRulesTargets() {
+		raw, err := os.ReadFile(item[1])
+		if err != nil {
+			continue
+		}
+		if fallbackTarget == "" {
+			fallbackPreset, fallbackTarget = item[0], item[1]
+		}
+		if strings.Contains(strings.ToLower(string(raw)), needle) {
+			return item[0], item[1]
+		}
+	}
+	if fallbackTarget != "" {
+		return fallbackPreset, fallbackTarget
+	}
+	return knownGlobalRulesTargets()[1][0], knownGlobalRulesTargets()[1][1]
 }
 
 func hydrateInstructionDoc(doc map[string]any, clientID string) map[string]any {
@@ -428,6 +477,27 @@ func hydrateInstructionDoc(doc map[string]any, clientID string) map[string]any {
 		"template":       template,
 		"text":           strings.ReplaceAll(template, "{{client_id}}", clientID),
 	}
+}
+
+// applyBootstrapLite trims full bootstrap payloads for small tasks. Permissions,
+// domain scope, global rules sync, read rules, global instructions and a short
+// compact index stay intact; full tool schemas and vocabulary terms are fetched
+// on demand via tools/list, memory_list_vocabulary or GET /api/mcp-rest-map.
+func applyBootstrapLite(result map[string]any) {
+	for _, key := range []string{"tools", "onboarding", "categories", "memory_types", "statuses"} {
+		delete(result, key)
+	}
+	if vocab, ok := result["vocabulary"].(map[string]any); ok {
+		result["vocabulary"] = map[string]any{
+			"version": vocab["version"], "counts": vocab["counts"],
+			"default_domain": vocab["default_domain"], "domains": vocab["domains"],
+			"terms": []any{}, "terms_count": vocab["terms_count"], "terms_returned": 0,
+			"terms_truncated": true, "details_omitted": true,
+			"hint": "Call memory_list_vocabulary or GET /api/vocabulary for full terms.",
+		}
+	}
+	result["profile"] = "lite"
+	result["full_profile_hint"] = "Omit profile=lite or call GET /api/bootstrap for full tools and vocabulary."
 }
 
 func toStoreCandidate(request CandidateRequest) memstore.CandidateRequest {

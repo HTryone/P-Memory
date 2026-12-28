@@ -294,14 +294,19 @@ func (s *Store) termByAlias(domain, dimension, name string) (termRow, error) {
 	return scanTermRow(row)
 }
 
-func requiredTermError(domain, dimension, name string) *StoreError {
+func requiredTermError(domain, dimension, name, category string) *StoreError {
+	suggested := map[string]any{"domain": domain, "dimension": dimension, "canonical_name": name}
+	if dimension == "key" && strings.TrimSpace(category) != "" {
+		suggested["category"] = category
+	}
 	return &StoreError{
 		Code: "VOCABULARY_TERM_REQUIRED", Status: 422,
 		Message: fmt.Sprintf("%s '%s' is not an ACTIVE term in domain '%s'.", dimension, name, domain),
 		Details: map[string]any{
 			"domain": domain, "dimension": dimension, "canonical_name": name,
 			"suggested_tool":      "memory_propose_term",
-			"suggested_arguments": map[string]any{"domain": domain, "dimension": dimension, "canonical_name": name},
+			"suggested_arguments": suggested,
+			"auto_register_hint": "manage_vocabulary/admin keys may pass auto_register_terms=true to register ACTIVE terms in one call.",
 		},
 	}
 }
@@ -314,7 +319,7 @@ func (s *Store) resolveTerm(domain, dimension, raw, category string, autoRegiste
 	row, err := s.termByAlias(domain, dimension, name)
 	if errors.Is(err, sql.ErrNoRows) {
 		if !autoRegister {
-			return termRow{}, requiredTermError(domain, dimension, name)
+			return termRow{}, requiredTermError(domain, dimension, name, category)
 		}
 		status := "ACTIVE"
 		if dimension == "key" {
@@ -361,7 +366,7 @@ func (s *Store) resolveTerm(domain, dimension, raw, category string, autoRegiste
 		}
 	case "REJECTED":
 		if !autoRegister {
-			return termRow{}, requiredTermError(domain, dimension, name)
+			return termRow{}, requiredTermError(domain, dimension, name, category)
 		}
 		if _, err := s.db.Exec(`UPDATE vocab_terms SET status='ACTIVE', version=version+1, updated_at=?,
 			reviewed_by=?, reviewed_at=? WHERE term_id=?`, nowISO(), identity.ActorID, nowISO(), current.TermID); err != nil {
@@ -377,7 +382,7 @@ func (s *Store) resolveTerm(domain, dimension, raw, category string, autoRegiste
 				"canonical_name": current.CanonicalName},
 		}
 	default:
-		return termRow{}, requiredTermError(domain, dimension, name)
+		return termRow{}, requiredTermError(domain, dimension, name, category)
 	}
 }
 

@@ -24,7 +24,7 @@ go build -o ..\bin\pmemory-go.exe .\cmd\pmemory
 
 ## 运行
 
-生产部署由 `D:\P-Memory\scripts\start-server.ps1` 启动 `D:\P-Memory\bin\pmemory-go.exe`，默认监听 `127.0.0.1:8787`，数据库 `data\pmemory.sqlite3`。
+生产部署由 `D:\P-Memory\scripts\start-server.ps1` 启动 `D:\P-Memory\dist\pmemory-go.exe`，默认监听 `127.0.0.1:8787`，数据库 `data\pmemory.sqlite3`。
 
 本地直接运行（以生产只读副本为例）：
 

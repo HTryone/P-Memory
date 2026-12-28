@@ -71,32 +71,32 @@ pmemory-go.exe              # 发行版就这一个二进制
 
 ## 密钥与权限
 
-首次启动自动生成唯一的 `shared-ai` admin Key，保存到 `.secrets\client-keys.txt`。不要复制、粘贴、截图或提交 Key。
+首次启动自动生成唯一的 `shared-ai` admin Key，保存到运行根（即 `pmemory-go.exe` 所在目录）的 `.secrets\client-keys.txt`，本机为 `dist\.secrets\client-keys.txt`；客户端应以 `bootstrap.global_rules_sync.key_file` 为准，不要硬编码绝对路径。不要复制、粘贴、截图或提交 Key。
 
 常用密钥命令（不回显明文）：
 
 ```powershell
 # 检查 shared-ai 是否存在，只看状态
-Select-String -Path .\.secrets\client-keys.txt -Pattern '^shared-ai=pm_' -Quiet
+Select-String -Path .\dist\.secrets\client-keys.txt -Pattern '^shared-ai=pm_' -Quiet
 
 # 启动服务；缺失或旧低权限 shared-ai 会自动签发/替换
-.\pmemory-go.exe
+.\dist\pmemory-go.exe
 
 # 手动刷新本机已知客户端托管块，必要时补齐 shared-ai
-.\pmemory-go.exe install-client --sync-known --provision-key --url http://127.0.0.1:8787 --key-file .\.secrets\client-keys.txt
+.\dist\pmemory-go.exe install-client --sync-known --provision-key --url http://127.0.0.1:8787 --key-file .\dist\.secrets\client-keys.txt
 
 # 只给指定客户端刷新托管块
-.\pmemory-go.exe install-client --self-update --client-id codex-desktop --url http://127.0.0.1:8787 --key-file .\.secrets\client-keys.txt
+.\dist\pmemory-go.exe install-client --self-update --client-id codex-desktop --url http://127.0.0.1:8787 --key-file .\dist\.secrets\client-keys.txt
 
 # 列出 Key 元数据（不含明文）
-$headers = @{ 'X-API-Key' = (Get-Content .\.secrets\client-keys.txt | Where-Object { $_ -like 'shared-ai=*' }).Split('=', 2)[1] }
+$headers = @{ 'X-API-Key' = (Get-Content .\dist\.secrets\client-keys.txt | Where-Object { $_ -like 'shared-ai=*' }).Split('=', 2)[1] }
 Invoke-RestMethod http://127.0.0.1:8787/api/keys -Headers $headers
 ```
 
 签发低权限 Key（仅外部分享时使用；响应包含明文，立即保存到安全位置，不要回显到聊天或日志）：
 
 ```powershell
-$headers = @{ 'X-API-Key' = (Get-Content .\.secrets\client-keys.txt | Where-Object { $_ -like 'shared-ai=*' }).Split('=', 2)[1] }
+$headers = @{ 'X-API-Key' = (Get-Content .\dist\.secrets\client-keys.txt | Where-Object { $_ -like 'shared-ai=*' }).Split('=', 2)[1] }
 $body = @{ label = 'readonly'; client_id = 'android-readonly'; scopes = @('read') } | ConvertTo-Json
 Invoke-RestMethod http://127.0.0.1:8787/api/keys -Method Post -Headers $headers -ContentType 'application/json' -Body $body
 Invoke-RestMethod http://127.0.0.1:8787/api/keys/<key_id> -Method Delete -Headers $headers

@@ -103,20 +103,37 @@ Scope：
   "domain_scope": {"state": "unbound", "scoped": false, "default_domain": null, "visible_domains": ["general"], "workspace": {"path": "D:\\new-business", "source": "bridge_cwd", "binding": null, "candidate_domain": "new-business"}, "available_domains": [{"domain": "general", "name": "通用"}], "write_policy": "explicit_required"},
   "memory_version": 0,
   "categories": ["USER_PROFILE", "PREFERENCES", "..."],
-  "tools": [{"name": "memory_bootstrap", "permission": "READ", "description": "..."}],
+  "tools": [{"name": "memory_bootstrap", "permission": "READ", "rest": "GET /api/bootstrap", "description": "..."}],
   "read_rules": ["Every new session: call memory_bootstrap before answering.", "..."],
   "compact_index": [{"memory_id": "mem_...", "domain": "general", "key": "city", "compact_text": "..."}],
   "compact_index_count": 1,
   "compact_index_limit": 100,
   "context_budget": {"enforced": true, "max_bytes": 65536, "compact_index_bytes": 1234, "vocabulary_terms_bytes": 5000},
   "global_instructions": {"doc_key": "global-memory", "version": 1, "text": "# P-Memory 全局长期记忆..."},
-  "global_rules_sync": {"required": true, "version": 1, "checksum": "...", "url": "http://127.0.0.1:8787", "key_file": "D:\\P-Memory\\.secrets\\client-keys.txt", "command": "\"D:\\P-Memory\\bin\\pmemory-go.exe\" install-client --self-update --provision-key --client-id codex-desktop --url \"http://127.0.0.1:8787\" --key-file \"D:\\P-Memory\\.secrets\\client-keys.txt\""},
+  "global_rules_sync": {"required": true, "version": 1, "checksum": "...", "url": "http://127.0.0.1:8787", "key_file": "D:\\P-Memory\\dist\\.secrets\\client-keys.txt", "target": "C:\\Users\\Htryone\\.dsh\\AGENTS.md", "command": "\"D:\\P-Memory\\dist\\pmemory-go.exe\" install-client --self-update --provision-key --client-id generic-ai --url \"http://127.0.0.1:8787\" --key-file \"D:\\P-Memory\\dist\\.secrets\\client-keys.txt\" --target \"C:\\Users\\Htryone\\.dsh\\AGENTS.md\""},
   "instruction_docs": [{"doc_key": "global-memory", "version": 1}, {"doc_key": "client-onboarding", "version": 1}],
   "initialization_state": {"database_ready": true, "compact_index_available": true, "compact_index_loaded": true, "global_instructions_loaded": true, "fts5_keyword_search": true, "client": "codex-desktop"},
   "next_step": "Follow global_instructions; register client on first connection; compact_index is already loaded; use memory_search for task recall.",
   "last_sync_at": "2026-12-19T..."
 }
 ```
+
+### 2.1.1 MCP ↔ REST 对照（高频）
+
+运行时权威表：`GET /api/mcp-rest-map`，以及 `bootstrap.tools[].rest` / `tools/list` 中的 `rest` 字段（31 个工具全覆盖）。
+
+| MCP 工具 | REST 等价 |
+| --- | --- |
+| `memory_bootstrap` | `GET /api/bootstrap`（轻量模式 `?profile=lite`） |
+| `memory_get_scope` | `GET /api/scope` |
+| `memory_bind_workspace` | `POST /api/workspaces/bind` |
+| `memory_search` | `GET\|POST /api/search` |
+| `memory_add_candidate` | `POST /api/memories/candidates` |
+| `memory_closeout_timeline` | `GET /api/closeouts` |
+| `memory_propose_term` | `POST /api/vocabulary/proposals` |
+| `memory_list_vocabulary` | `GET /api/vocabulary` |
+| `memory_maintenance` | `GET /api/maintenance/status`；`POST /api/maintenance/{action}` |
+| `memory_create_credential` | `POST /api/credentials` |
 
 ### 2.2 来源（原始证据）
 
@@ -128,7 +145,7 @@ Scope：
 
 ### 2.2.1 专用加密凭据
 
-凭据与普通记忆、来源、版本、冲突完全分离，正文使用 Fernet 加密存入 `credentials` 表，主密钥文件默认 `D:\P-Memory\.secrets\credentials.key`（可用 `PMEMORY_CREDENTIALS_KEY_FILE` 覆盖）。所有 `/api/credentials*` 响应带 `Cache-Control: no-store` 与 `Pragma: no-cache`；除显式 `reveal` 外只返回脱敏元数据（`secret_id`、`domain`、`entity`、`key`、`label`、`fingerprint`、`status`、时间与操作者）。`fingerprint` 是以凭据密钥派生的 HMAC-SHA256，不是明文哈希。
+凭据与普通记忆、来源、版本、冲突完全分离，正文使用 Fernet 加密存入 `credentials` 表，主密钥文件默认位于运行根 `<可执行文件所在目录>\.secrets\credentials.key`（本机 `D:\P-Memory\dist\.secrets\credentials.key`，可用 `PMEMORY_CREDENTIALS_KEY_FILE` 覆盖）。所有 `/api/credentials*` 响应带 `Cache-Control: no-store` 与 `Pragma: no-cache`；除显式 `reveal` 外只返回脱敏元数据（`secret_id`、`domain`、`entity`、`key`、`label`、`fingerprint`、`status`、时间与操作者）。`fingerprint` 是以凭据密钥派生的 HMAC-SHA256，不是明文哈希。
 
 | 方法 | 路径 | 权限 | 说明 |
 | --- | --- | --- | --- |
@@ -306,7 +323,7 @@ consolidate 仅在知识类目内按 `(domain, category)` 检测：只有完整�
 $env:PMEMORY_URL = 'http://127.0.0.1:8787'
 $env:PMEMORY_API_KEY = '<程序内部读取 .secrets/client-keys.txt 的 shared-ai= 行，绝不打印或提交>'
 $env:PMEMORY_CLIENT_ID = 'codex-desktop'
-& D:\P-Memory\bin\pmemory-go.exe mcp-stdio
+& D:\P-Memory\dist\pmemory-go.exe mcp-stdio
 ```
 
 - 支持 `--url`、`--api-key`、`--client-id`、`--workspace`、`--domain`、`--timeout` 覆盖环境变量；`PMEMORY_URL` 可写基础地址或直接写 `.../mcp` / `.../mcp/messages`。

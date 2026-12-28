@@ -43,7 +43,7 @@ func runInstallClient(args []string) int {
 	flags.StringVar(&options.target, "target", "", "explicit global instruction file path")
 	flags.StringVar(&options.clientID, "client-id", "codex-desktop", "client identity used for bootstrap verification")
 	flags.StringVar(&options.serviceURL, "url", envOr("PMEMORY_URL", "http://127.0.0.1:8787"), "P-Memory service URL")
-	flags.StringVar(&options.keyFile, "key-file", `D:\P-Memory\.secrets\client-keys.txt`, "path to the local client key file")
+	flags.StringVar(&options.keyFile, "key-file", envOr("PMEMORY_KEY_FILE", filepath.Join(executableRoot(), ".secrets", "client-keys.txt")), "path to the local client key file")
 	flags.BoolVar(&options.dryRun, "dry-run", false, "print the planned change without writing")
 	flags.BoolVar(&options.provisionKey, "provision-key", false, "provision or replace the shared local-AI key when necessary")
 	flags.BoolVar(&options.selfUpdate, "self-update", false, "resolve the target from client-id and update its managed block")
@@ -93,19 +93,22 @@ func runInstallClient(args []string) int {
 		}
 		return 0
 	}
-	presetName := options.client
-	if presetName == "" {
-		if options.selfUpdate {
-			presetName = options.clientID
-		} else {
-			presetName = "codex"
-		}
-	}
 	if options.target == "" {
-		_, resolved, err := resolvePreset(presetName)
+		presetName := options.client
+		if presetName == "" {
+			if options.selfUpdate {
+				presetName = options.clientID
+			} else {
+				presetName = "codex"
+			}
+		}
+		canonical, resolved, err := resolveSelfUpdateTarget(presetName)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "INSTALL FAIL:", err)
 			return 1
+		}
+		if options.selfUpdate {
+			options.clientID = canonical
 		}
 		options.target = resolved
 	}
@@ -151,7 +154,7 @@ func installForTarget(options installOptions) error {
 	if strings.TrimSpace(text) == "" {
 		return fmt.Errorf("bootstrap global_instructions text is empty")
 	}
-	block := buildManagedBlock(globalDocument, options.clientID)
+	block := buildManagedBlock(globalDocument, options.clientID, options.target)
 	action, err := installManagedBlock(options.target, block, options.dryRun)
 	if err != nil {
 		return err
@@ -179,7 +182,39 @@ func resolvePreset(client string) (string, string, error) {
 	}
 }
 
-func buildManagedBlock(globalDocument map[string]any, clientID string) string {
+// resolveSelfUpdateTarget resolves a preset name or an arbitrary client_id (for example
+// the shared "shared-ai" identity) to a concrete global rules file. Unknown client IDs
+// are matched against existing managed blocks first so the generated command stays
+// runnable without requiring --target on every call.
+func resolveSelfUpdateTarget(client string) (string, string, error) {
+	if canonical, target, err := resolvePreset(client); err == nil {
+		return canonical, target, nil
+	}
+	needle := "--client-id " + strings.ToLower(strings.TrimSpace(client))
+	var fallbackPreset, fallbackTarget string
+	for _, name := range []string{"generic-ai", "codex-desktop", "claude-desktop"} {
+		preset, target, err := resolvePreset(name)
+		if err != nil {
+			continue
+		}
+		raw, readErr := os.ReadFile(target)
+		if readErr != nil {
+			continue
+		}
+		if fallbackTarget == "" {
+			fallbackPreset, fallbackTarget = preset, target
+		}
+		if strings.Contains(strings.ToLower(string(raw)), needle) {
+			return preset, target, nil
+		}
+	}
+	if fallbackTarget != "" {
+		return fallbackPreset, fallbackTarget, nil
+	}
+	return "", "", fmt.Errorf("unknown client preset %q; pass --target <path>", client)
+}
+
+func buildManagedBlock(globalDocument map[string]any, clientID string, target string) string {
 	checksum := stringFromAny(globalDocument["checksum"])
 	if len(checksum) > 12 {
 		checksum = checksum[:12]
@@ -187,8 +222,12 @@ func buildManagedBlock(globalDocument map[string]any, clientID string) string {
 	if checksum == "" {
 		checksum = "-"
 	}
-	header := fmt.Sprintf("%s\n<!-- 由 P-Memory 记忆库自动生成：instruction_docs/%s v%d · sha256:%s · 更新请重跑 install-client --self-update --client-id %s -->\n",
-		startMarker, stringFromAny(globalDocument["doc_key"]), intFromAny(globalDocument["version"]), checksum, clientID)
+	command := "install-client --self-update --client-id " + clientID
+	if strings.TrimSpace(target) != "" {
+		command += ` --target "` + target + `"`
+	}
+	header := fmt.Sprintf("%s\n<!-- 由 P-Memory 记忆库自动生成：instruction_docs/%s v%d · sha256:%s · 更新请重跑 %s -->\n",
+		startMarker, stringFromAny(globalDocument["doc_key"]), intFromAny(globalDocument["version"]), checksum, command)
 	return header + strings.TrimSpace(stringFromAny(globalDocument["text"])) + "\n" + endMarker
 }
 
